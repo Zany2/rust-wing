@@ -1,0 +1,127 @@
+name: Rust checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native Kafka build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config zlib1g-dev libcurl4-openssl-dev
+      - name: Install stable Rust and rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Test default features
+        run: cargo +stable test --workspace --locked
+      - name: Test capacity harness with small real sockets
+        run: cargo +stable test -p rust-wing-axum --example capacity --locked
+      - name: Test authenticated integration reference
+        run: cargo +stable test -p rust-wing-example --example authenticated --locked
+      - name: Check independent adapter features
+        shell: bash
+        run: |
+          set -euo pipefail
+          for feature in redis nats kafka; do
+            cargo +stable check -p rust-wing-adapter --no-default-features --features "$feature" --tests --locked
+          done
+      # Linux runs the native Kafka mock; Windows checks its explicit unsupported surface Linux 运行原生 Kafka 模拟测试，Windows 检查明确的不可用接口
+      - name: Test all features
+        run: cargo +stable test --workspace --all-features --locked
+
+  brokers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUST_WING_TEST_REDIS_URL: redis://127.0.0.1:6379
+      RUST_WING_TEST_NATS_URL: nats://127.0.0.1:4222
+      RUST_WING_TEST_KAFKA_BROKERS: 127.0.0.1:9092
+    services:
+      redis:
+        image: redis:7.4.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      nats:
+        image: nats:2.10.26-alpine
+        ports:
+          - 4222:4222
+      kafka:
+        image: apache/kafka:3.9.1
+        ports:
+          - 9092:9092
+        env:
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 10s --health-timeout 10s
+          --health-start-period 20s --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native Kafka build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config zlib1g-dev libcurl4-openssl-dev
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Wait for NATS
+        run: |
+          timeout 30 bash -c 'until (: </dev/tcp/127.0.0.1/4222) 2>/dev/null; do sleep 1; done'
+      - name: Build integration tests
+        run: cargo +stable test -p rust-wing-adapter --all-features --no-run --locked
+      - name: Test Redis presence against the service
+        run: cargo +stable test -p rust-wing-adapter --features redis --lib redis::tests::redis_ --locked -- --ignored --nocapture
+      - name: Test broker lifecycle and reconnection
+        run: cargo +stable test -p rust-wing-adapter --all-features --test broker_lifecycle --locked -- --include-ignored --skip kafka_subscriber_recovers_after_operator_outage --nocapture
+      - name: Test distributed NATS and Kafka routing
+        run: cargo +stable test -p rust-wing-adapter --all-features --test distributed_transports --locked -- --ignored --nocapture
+      - name: Test Kafka offsets and historical messages against the service
+        run: cargo +stable test -p rust-wing-adapter --features kafka --test kafka_delivery --locked -- --nocapture
+      - name: Test Kafka broker outage and idle recovery
+        env:
+          KAFKA_CONTAINER: ${{ job.services.kafka.id }}
+        run: bash .github/scripts/kafka-outage.sh
+      - name: Show broker logs on failure
+        if: failure()
+        env:
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+          NATS_CONTAINER: ${{ job.services.nats.id }}
+          KAFKA_CONTAINER: ${{ job.services.kafka.id }}
+        run: |
+          for container in "$REDIS_CONTAINER" "$NATS_CONTAINER" "$KAFKA_CONTAINER"; do
+            docker logs --tail 200 "$container"
+          done

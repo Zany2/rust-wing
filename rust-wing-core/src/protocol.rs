@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{Result, RustWingError};
 
-// Default wire protocol version 默认线协议版本
+// Default wire protocol version 默认线上协议版本
 pub const DEFAULT_PROTOCOL_VERSION: u16 = 1;
 // Heartbeat event name 心跳事件名称
 pub const HEARTBEAT_EVENT: &str = "client_report";
@@ -12,7 +12,7 @@ pub const HEARTBEAT_EVENT: &str = "client_report";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageType {
-    // Client heartbeat 心跳上报
+    // Client heartbeat 客户端心跳上报
     Heartbeat,
     // Heartbeat acknowledgement 心跳确认
     HeartbeatAck,
@@ -32,6 +32,10 @@ pub enum FrameKind {
     Text,
     // Binary payload 二进制负载
     Binary,
+    // Ping control frame Ping 控制帧
+    Ping,
+    // Pong control frame Pong 控制帧
+    Pong,
     // Close control frame 关闭控制帧
     Close,
 }
@@ -154,6 +158,28 @@ impl WsMessage {
 }
 
 impl OutboundFrame {
+    // Validate wire constraints before routing or queueing 在路由或入队前校验线上协议约束
+    pub fn validate(&self) -> Result<()> {
+        match self.kind {
+            FrameKind::Text | FrameKind::Close => {
+                std::str::from_utf8(&self.payload).map_err(|_| {
+                    RustWingError::InvalidFrame("text and close payloads must be UTF-8")
+                })?;
+                if self.kind == FrameKind::Close && self.payload.len() > 123 {
+                    return Err(RustWingError::InvalidFrame(
+                        "close reason exceeds 123 bytes",
+                    ));
+                }
+            }
+            FrameKind::Ping | FrameKind::Pong if self.payload.len() > 125 => {
+                return Err(RustWingError::InvalidFrame(
+                    "control payload exceeds 125 bytes",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     // Build a text frame 构建文本帧
     pub fn text(payload: impl Into<Vec<u8>>) -> Self {
         Self {
@@ -166,6 +192,22 @@ impl OutboundFrame {
     pub fn binary(payload: impl Into<Vec<u8>>) -> Self {
         Self {
             kind: FrameKind::Binary,
+            payload: payload.into(),
+        }
+    }
+
+    // Build a ping frame 构建 Ping 帧
+    pub fn ping(payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            kind: FrameKind::Ping,
+            payload: payload.into(),
+        }
+    }
+
+    // Build a pong frame 构建 Pong 帧
+    pub fn pong(payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            kind: FrameKind::Pong,
             payload: payload.into(),
         }
     }
@@ -195,6 +237,6 @@ pub fn now_millis() -> i64 {
     let Ok(duration) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return 0;
     };
-    // Convert the timestamp to the wire format 将时间戳转换为线协议格式
+    // Convert the timestamp to the wire format 将时间戳转换为线上协议格式
     duration.as_millis() as i64
 }

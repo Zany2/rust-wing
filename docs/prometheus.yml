@@ -1,0 +1,17 @@
+# Adapt target networking and mount a file containing the configured x-api-key 调整目标网络并挂载保存 x-api-key 的文件
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+
+rule_files:
+  - rust-wing-alerts.yml
+
+scrape_configs:
+  - job_name: rust-wing
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:3000"]
+    http_headers:
+      x-api-key:
+        files:
+          - /etc/prometheus/rust-wing-api-key

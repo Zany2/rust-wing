@@ -6,6 +6,8 @@ pub mod config;
 pub mod error;
 // Public identity module 公共身份模块
 pub mod identity;
+// Public lifecycle module 公共生命周期模块
+pub mod lifecycle;
 // Public manager module 公共管理模块
 pub mod manager;
 // Public protocol module 公共协议模块
@@ -15,19 +17,25 @@ pub mod session;
 
 // Re-export cluster APIs 重导出集群接口
 pub use cluster::{
-    Cluster, ClusterEnvelope, MemoryPresenceStore, NodePublisher, PresenceStore, Route,
+    Cluster, ClusterEnvelope, ClusterTarget, MemoryPresenceStore, NodeLease, NodePublisher,
+    PresenceStore, Route, RouteClaim, RouteRefresh,
 };
 // Re-export config APIs 重导出配置接口
-pub use config::{ClusterBackendConfig, ClusterConfig, ConnectionPolicy, RustWingConfig};
+pub use config::{
+    ClusterConfig, ConnectionPolicy, MaintenanceConfig, ResourceLimits, RustWingConfig,
+};
 // Re-export error APIs 重导出错误接口
 pub use error::{Result, RustWingError};
 // Re-export identity APIs 重导出身份接口
-pub use identity::{DeviceId, Identity, NodeId, SessionId, UserId};
-// Re-export manager API 重导出管理接口
-pub use manager::RustWing;
+pub use identity::{ClientId, ConnectionType, Identity, NodeId, SessionId, UserId};
+// Re-export lifecycle APIs 重导出生命周期接口
+pub use lifecycle::{DisconnectCause, SessionEvent};
+// Re-export manager API 重导出管理器接口
+pub use manager::{DeliveryReport, RuntimeHealth, RuntimeStatus, RustWing, StatsSnapshot};
 // Re-export protocol APIs 重导出协议接口
 pub use protocol::{
-    FrameKind, HeartbeatAckData, HeartbeatData, MessageType, OutboundFrame, WsMessage,
+    FrameKind, HEARTBEAT_EVENT, HeartbeatAckData, HeartbeatData, MessageType, OutboundFrame,
+    WsMessage, now_millis,
 };
 // Re-export session APIs 重导出会话接口
 pub use session::{AcceptedSession, Session, SessionSnapshot};

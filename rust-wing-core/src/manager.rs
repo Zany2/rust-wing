@@ -1,82 +1,260 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
 
-use crate::cluster::{Cluster, ClusterEnvelope, MemoryPresenceStore, NoopPublisher, Route};
-use crate::config::{ClusterBackendConfig, ConnectionPolicy, RustWingConfig};
+use crate::cluster::Cluster;
+use crate::config::RustWingConfig;
 use crate::error::{Result, RustWingError};
 use crate::identity::{Identity, SessionId, UserId};
-use crate::protocol::{HeartbeatAckData, OutboundFrame};
-use crate::session::{AcceptedSession, Session, SessionSnapshot};
+use crate::lifecycle::{DisconnectCause, SessionEvent};
+use crate::protocol::HeartbeatAckData;
+use crate::session::{AcceptedSession, Session};
+
+mod cleanup;
+mod delivery;
+mod disconnect;
+mod events;
+mod maintenance;
+mod presence;
+mod query;
+mod registry;
+mod runtime;
+mod stats;
+mod transport;
+
+use cleanup::{CleanupCursor, PendingPresenceCleanup};
+use presence::generate_instance_id;
+use registry::Registry;
+use runtime::RuntimeState;
+pub use runtime::{RuntimeHealth, RuntimeStatus};
+use stats::RuntimeStats;
+pub use stats::StatsSnapshot;
+use transport::{BackgroundTask, TransportTasks};
+
+// Bound default shutdown even when a dependency stalls 依赖停滞时也限制默认关闭等待时间
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+// Retry route removal within a finite per-attempt deadline 在有限单次期限内重试路由删除
+const PRESENCE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+const PRESENCE_CLEANUP_ATTEMPTS: usize = 3;
 
 // Main connection manager 主连接管理器
 #[derive(Clone)]
 pub struct RustWing {
     // Shared manager state 共享管理器状态
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 // Internal manager state 内部管理器状态
-struct Inner {
+pub(super) struct Inner {
+    // Fail fast before allocating sessions or waiting on user locks 分配会话或等待用户锁前快速拒绝过载
+    admission_slots: tokio::sync::Semaphore,
+    connection_slots: Arc<tokio::sync::Semaphore>,
     // Normalized runtime configuration 归一化后的运行配置
     config: RustWingConfig,
     // Optional cluster dependencies 可选集群依赖
     cluster: Option<Cluster>,
     // Local session registry 本地会话注册表
     registry: Registry,
+    // Non-blocking session lifecycle event channel 非阻塞会话生命周期事件通道
+    session_events: broadcast::Sender<SessionEvent>,
+    // Runtime counters for lightweight observability 轻量可观测性使用的运行计数器
+    stats: RuntimeStats,
+    // Runtime instance identifier used for node lease ownership 用于节点租约归属的运行实例标识
+    instance_id: String,
+    // Stop signal for the background node lease refresher 节点租约后台刷新任务的停止信号
+    lease_stop: Mutex<Option<watch::Sender<bool>>>,
+    // Managed node lease refresher task 托管的节点租约刷新任务
+    lease_task: Mutex<Option<JoinHandle<()>>>,
+    // Stop signal for the background maintenance task 后台维护任务的停止信号
+    maintenance_stop: Mutex<Option<watch::Sender<bool>>>,
+    // Managed session maintenance task 托管的会话维护任务
+    maintenance_task: Mutex<Option<JoinHandle<()>>>,
+    // Shared runtime lifecycle and health state 共享运行时生命周期与健康状态
+    runtime: RuntimeState,
+    // Serialize repeated shutdown requests 串行化重复关闭请求
+    shutdown_lock: tokio::sync::Mutex<()>,
+    // Drain in-flight admissions before shutdown snapshots sessions 关闭获取会话快照前等待接入操作结束
+    admission_lock: tokio::sync::RwLock<()>,
+    // Transports remain tracked after their sessions leave the registry 会话离开注册表后仍跟踪其传输任务
+    transports: TransportTasks,
+    // Retain failed or cancelled cleanups for automatic and explicit retries 保留失败或取消的清理，供自动及显式重试
+    pending_presence_cleanup: Mutex<BTreeMap<SessionId, Arc<PendingPresenceCleanup>>>,
+    presence_cleanup_cursor: Mutex<CleanupCursor>,
 }
 
-// Local indexes for active sessions 活跃会话的本地索引
-#[derive(Default)]
-struct Registry {
-    // Direct session lookup by id 按会话标识直接查找
-    by_session: DashMap<SessionId, Session>,
-    // Reverse index from user to session ids 用户到会话标识的反向索引
-    by_user: DashMap<UserId, HashSet<SessionId>>,
+// An unfinished admission must also roll back when its future is dropped 未完成接入的 future 被释放时也必须回滚
+struct PendingAdmission {
+    wing: RustWing,
+    session: Option<Session>,
+}
+
+impl PendingAdmission {
+    fn disarm(&mut self) {
+        self.session = None;
+    }
+}
+
+impl Drop for PendingAdmission {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.wing.inner.registry.remove(&session);
+            session.close("session admission cancelled");
+            // Persist the cleanup obligation before scheduling asynchronous deletion 调度异步删除前先保留清理责任
+            self.wing.spawn_presence_cleanup(session);
+        }
+    }
+}
+
+// Unconfirmed startup may already have acquired a lease 未确认的启动也可能已经获取租约
+struct PendingStartup(Option<RustWing>);
+
+impl PendingStartup {
+    async fn rollback(&mut self, error: RustWingError) -> RustWingError {
+        let result = match &self.0 {
+            Some(wing) => wing.shutdown().await,
+            None => return error,
+        };
+        self.0 = None;
+        match result {
+            Ok(_) => error,
+            Err(cleanup) => RustWingError::Cluster(format!(
+                "startup failed: {error}; startup rollback failed: {cleanup}"
+            )),
+        }
+    }
+}
+
+impl Drop for PendingStartup {
+    fn drop(&mut self) {
+        if let Some(wing) = self.0.take() {
+            wing.inner.runtime.mark_stopping();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = wing.shutdown().await;
+                });
+            }
+        }
+    }
+}
+
+// Delivery result split by local and remote routing 本地与远程路由拆分后的投递结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeliveryReport {
+    // Number of local sessions that accepted the frame 接收帧的本地会话数量
+    pub local_sessions: usize,
+    // Number of remote nodes that received a cluster publish 接收集群发布的远端节点数量
+    pub remote_nodes: usize,
+    // Number of remote nodes that failed to publish cluster envelopes 集群信封发布失败的远端节点数量
+    pub remote_failures: usize,
+}
+
+impl DeliveryReport {
+    // Total successful delivery targets using legacy counting semantics 使用旧计数语义统计成功投递目标
+    pub fn delivered(&self) -> usize {
+        self.local_sessions + self.remote_nodes
+    }
+
+    // Count all remote publish attempts 统计全部远端发布尝试
+    pub fn remote_attempts(&self) -> usize {
+        self.remote_nodes + self.remote_failures
+    }
 }
 
 impl RustWing {
     // Create a standalone manager 创建独立管理器
     pub fn new(config: RustWingConfig) -> Self {
-        Self::with_cluster(config, None)
+        let mut wing = Self::assemble(config, None);
+        wing.start_maintenance();
+        wing.inner.runtime.mark_running();
+        wing
     }
 
     // Create a manager by assembling the configured backend 按配置组装后端并创建管理器
     pub async fn from_config(config: RustWingConfig) -> Result<Self> {
-        // Normalize before backend selection so defaults are stable 后端选择前先归一化配置以稳定默认值
         let config = config.normalized();
-        // Skip backend creation when cluster routing is disabled 未启用集群路由时跳过后端创建
+        config.validate()?;
         if !config.cluster.enabled {
-            return Ok(Self::with_cluster(config, None));
+            let mut wing = Self::assemble(config, None);
+            wing.start_maintenance();
+            wing.inner.runtime.mark_running();
+            return Ok(wing);
         }
 
-        // Build the selected backend from explicit configuration 依据显式配置构建所选后端
-        let cluster = match &config.cluster.backend {
-            ClusterBackendConfig::Memory => Cluster::new(MemoryPresenceStore::new(), NoopPublisher),
-            ClusterBackendConfig::Redis { url } if url.trim().is_empty() => {
-                return Err(RustWingError::InvalidConfig(
-                    "redis backend requires a non-empty url".into(),
-                ));
-            }
-            ClusterBackendConfig::Redis { .. } => {
-                return Err(RustWingError::BackendUnavailable("redis".into()));
-            }
-        };
-
-        Ok(Self::with_cluster(config, Some(cluster)))
+        Err(RustWingError::InvalidConfig(
+            "cluster.enabled requires adapter-provided cluster dependencies".into(),
+        ))
     }
 
-    // Create a manager with optional cluster support 创建带可选集群支持的管理器
-    pub fn with_cluster(config: RustWingConfig, cluster: Option<Cluster>) -> Self {
+    // Assemble a manager before checked startup 供校验式启动使用的管理器组装方法
+    fn assemble(config: RustWingConfig, cluster: Option<Cluster>) -> Self {
+        let config = config.normalized();
+        let cluster_enabled = config.cluster.enabled;
+        let maintenance_enabled = config.maintenance.enabled;
+        let (session_events, _) = broadcast::channel(config.session_event_capacity);
         Self {
             inner: Arc::new(Inner {
-                config: config.normalized(),
+                admission_slots: tokio::sync::Semaphore::new(
+                    config
+                        .limits
+                        .max_concurrent_admissions
+                        .min(tokio::sync::Semaphore::MAX_PERMITS),
+                ),
+                connection_slots: Arc::new(tokio::sync::Semaphore::new(
+                    config
+                        .limits
+                        .max_connections
+                        .min(tokio::sync::Semaphore::MAX_PERMITS),
+                )),
+                config,
                 cluster,
                 registry: Registry::default(),
+                session_events,
+                stats: RuntimeStats::default(),
+                instance_id: generate_instance_id(),
+                lease_stop: Mutex::new(None),
+                lease_task: Mutex::new(None),
+                maintenance_stop: Mutex::new(None),
+                maintenance_task: Mutex::new(None),
+                runtime: RuntimeState::new(cluster_enabled, maintenance_enabled),
+                shutdown_lock: tokio::sync::Mutex::new(()),
+                admission_lock: tokio::sync::RwLock::new(()),
+                transports: TransportTasks::default(),
+                pending_presence_cleanup: Mutex::new(BTreeMap::new()),
+                presence_cleanup_cursor: Mutex::new(CleanupCursor::default()),
             }),
         }
+    }
+
+    // Create a manager and validate the node lease before use 创建管理器并在使用前校验节点租约
+    pub async fn with_cluster_checked(
+        config: RustWingConfig,
+        cluster: Option<Cluster>,
+    ) -> Result<Self> {
+        let config = config.normalized();
+        config.validate()?;
+        if config.cluster.enabled && cluster.is_none() {
+            return Err(RustWingError::InvalidConfig(
+                "cluster.enabled requires cluster dependencies".into(),
+            ));
+        }
+        if config.cluster.enabled && tokio::runtime::Handle::try_current().is_err() {
+            return Err(RustWingError::InvalidConfig(
+                "cluster startup requires a Tokio runtime".into(),
+            ));
+        }
+        let mut wing = Self::assemble(config, cluster);
+        let mut pending = PendingStartup(Some(wing.clone()));
+        if let Err(error) = wing.register_node_lease().await {
+            return Err(pending.rollback(error).await);
+        }
+        wing.start_maintenance();
+        wing.inner.runtime.mark_running();
+        wing.start_node_lease_refresher();
+        pending.0 = None;
+        Ok(wing)
     }
 
     // Borrow the normalized runtime configuration 借用归一化后的运行配置
@@ -86,52 +264,467 @@ impl RustWing {
 
     // Accept a new client session 接收新的客户端会话
     pub async fn accept(&self, identity: Identity) -> Result<AcceptedSession> {
-        // Create the bounded outbound channel and session handle 创建有界出站通道和会话句柄
-        let accepted = AcceptedSession::new(
+        self.ensure_accepting()?;
+        let _admission_slot = self
+            .inner
+            .admission_slots
+            .try_acquire()
+            .map_err(|_| RustWingError::CapacityExceeded("concurrent admissions"))?;
+        let _admission_guard = self.inner.admission_lock.read().await;
+        let _operation_guard = self
+            .inner
+            .registry
+            .operation_lock(&identity.connection_type, &identity.user_id)
+            .lock()
+            .await;
+        self.ensure_accepting()?;
+        let connection_slot = self
+            .inner
+            .connection_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RustWingError::CapacityExceeded("connections"))?;
+        let accepted = AcceptedSession::with_limits(
             self.inner.config.node_id.clone(),
             identity,
             self.inner.config.write_queue_capacity,
+            self.inner.config.limits.clone(),
+            Some(connection_slot),
+            self.inner.stats.traffic.clone(),
         );
+        let mut pending = PendingAdmission {
+            wing: self.clone(),
+            session: Some(accepted.session.clone()),
+        };
 
-        // Insert the session and collect sessions replaced by policy 插入会话并收集被策略替换的会话
         let replaced = self.insert_session(accepted.session.clone());
-        // Close and unregister sessions displaced by single-connection mode 关闭并注销被单连接模式替换的会话
         for session in replaced {
-            session.close("replaced by a newer connection");
-            let _ = self.unregister(&session).await;
+            let _ = self
+                .finalize_removed_session(&session, DisconnectCause::Replaced)
+                .await;
         }
 
-        // Publish the accepted route when clustering is enabled 启用集群时发布已接收路由
-        self.register_presence(&accepted.session).await?;
-        // Return the live session pair 返回活跃会话组合
+        let claim = match self.claim_presence(&accepted.session).await {
+            Ok(claim) => claim,
+            Err(error) => {
+                self.rollback_unaccepted_session(&accepted.session, "presence claim failed")
+                    .await;
+                pending.disarm();
+                return Err(error);
+            }
+        };
+
+        if let Err(error) = self.close_displaced_cluster_sessions(claim.displaced).await {
+            self.rollback_unaccepted_session(
+                &accepted.session,
+                "cluster session replacement failed",
+            )
+            .await;
+            pending.disarm();
+            return Err(error);
+        }
+
+        if let Err(error) = self.ensure_accepting() {
+            self.rollback_unaccepted_session(&accepted.session, "runtime no longer ready")
+                .await;
+            pending.disarm();
+            return Err(error);
+        }
+
+        pending.disarm();
+        self.emit_session_event(SessionEvent::Connected {
+            session: accepted.session.snapshot(),
+        });
         Ok(accepted)
+    }
+
+    // Accept a new user session in the default connection system 接收默认连接体系中的用户会话
+    pub async fn accept_user(&self, user_id: impl Into<UserId>) -> Result<AcceptedSession> {
+        self.accept(Identity::default_connection(user_id)).await
+    }
+
+    // Accept a new user client session in the default connection system 接收默认连接体系中的用户客户端会话
+    pub async fn accept_client(
+        &self,
+        user_id: impl Into<UserId>,
+        client_id: impl Into<crate::identity::ClientId>,
+    ) -> Result<AcceptedSession> {
+        self.accept(Identity::default_connection(user_id).with_client(client_id))
+            .await
+    }
+
+    // Gracefully unregister local sessions and release the node lease 优雅注销本地会话并释放节点租约
+    pub async fn shutdown(&self) -> Result<usize> {
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_TIMEOUT).await
+    }
+
+    // Bound the whole shutdown; incomplete cleanup stays retryable in Stopping 限制整个关闭流程；未完成的清理保留在 Stopping 状态以供重试
+    pub async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _shutdown_guard = tokio::time::timeout_at(deadline, self.inner.shutdown_lock.lock())
+            .await
+            .map_err(|_| RustWingError::Timeout("runtime shutdown"))?;
+        if self.runtime_status() == RuntimeStatus::Stopped {
+            return Ok(0);
+        }
+        self.inner.runtime.mark_stopping();
+
+        // Notify sockets before waiting on admission or infrastructure 先通知 socket，再等待接入或基础设施
+        let sessions = self.all_sessions();
+        let session_count = sessions.len();
+        for session in sessions {
+            session.close(DisconnectCause::RuntimeShutdown.close_reason());
+        }
+        match tokio::time::timeout_at(deadline, self.shutdown_inner(session_count)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.inner.transports.abort_all();
+                for task in [&self.inner.lease_task, &self.inner.maintenance_task] {
+                    if let Some(task) = task
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                    {
+                        task.abort();
+                    }
+                }
+                Err(RustWingError::Timeout("runtime shutdown"))
+            }
+        }
+    }
+
+    async fn shutdown_inner(&self, session_count: usize) -> Result<usize> {
+        let _admission_guard = self.inner.admission_lock.write().await;
+
+        if let Some(lease_stop) = self
+            .inner
+            .lease_stop
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            let _ = lease_stop.send(true);
+        }
+        if let Some(maintenance_stop) = self
+            .inner
+            .maintenance_stop
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            let _ = maintenance_stop.send(true);
+        }
+
+        let lease_task = self
+            .inner
+            .lease_task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .map(BackgroundTask::new);
+        let maintenance_task = self
+            .inner
+            .maintenance_task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .map(BackgroundTask::new);
+        let mut first_error = None;
+        if let Some(task) = lease_task {
+            if let Err(error) = task.join("node lease task").await {
+                first_error = Some(error);
+            }
+        }
+        if let Some(task) = maintenance_task {
+            if let Err(error) = task.join("maintenance task").await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+
+        if let Err(error) = self.retry_presence_cleanup().await {
+            first_error.get_or_insert(error);
+        }
+        let sessions = self.all_sessions();
+        for session in &sessions {
+            if let Err(error) = self
+                .unregister_with_cause(session, DisconnectCause::RuntimeShutdown)
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        self.inner.transports.wait().await;
+        // A transport may enqueue cleanup after the first snapshot 传输可能在首次快照后新增清理责任
+        if let Err(error) = self.retry_presence_cleanup().await {
+            first_error.get_or_insert(error);
+        }
+        if let Err(error) = self.unregister_node_lease().await {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => {
+                self.inner.runtime.mark_stopped();
+                Ok(session_count)
+            }
+        }
     }
 
     // Remove one session from local and cluster state 从本地与集群状态中移除一个会话
     pub async fn unregister(&self, session: &Session) -> Result<()> {
-        // Remove the session from the local registry 从本地注册表移除会话
-        self.inner.registry.remove(session);
+        self.unregister_with_cause(session, DisconnectCause::Unregistered)
+            .await
+            .map(|_| ())
+    }
 
-        // Remove the distributed route when cluster presence is active 当集群在线状态启用时删除分布式路由
+    // Remove one session with an explicit lifecycle cause 使用明确生命周期原因移除一条会话
+    pub async fn unregister_with_cause(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> Result<bool> {
+        let _operation_guard = self
+            .inner
+            .registry
+            .operation_lock(session.connection_type(), session.user_id())
+            .lock()
+            .await;
+        self.unregister_with_cause_unlocked(session, cause).await
+    }
+
+    // Remove one session while its user operation lock is already held 用户操作锁已持有时移除一条会话
+    async fn unregister_with_cause_unlocked(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> Result<bool> {
+        let Some(removed) = self.inner.registry.remove(session) else {
+            if self
+                .inner
+                .pending_presence_cleanup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(session.id())
+            {
+                self.remove_queued_session_presence(session).await?;
+            }
+            return Ok(false);
+        };
+        self.finalize_removed_session(&removed, cause).await?;
+        Ok(true)
+    }
+
+    async fn finalize_removed_session(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> Result<()> {
+        self.close_removed_session(session, cause);
+        self.remove_session_presence(session).await
+    }
+
+    pub(super) fn remove_local_session_with_cause(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> bool {
+        let Some(removed) = self.inner.registry.remove(session) else {
+            return false;
+        };
+        self.close_removed_session(&removed, cause);
+        self.spawn_presence_cleanup(removed);
+        true
+    }
+
+    // Keep cleanup obligations durable in memory without spawning one task per session 保留内存清理责任，不为每条会话生成任务
+    fn remove_local_session_and_queue_cleanup(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> bool {
+        let Some(removed) = self.inner.registry.remove(session) else {
+            return false;
+        };
+        self.close_removed_session(&removed, cause);
+        if self.inner.cluster.is_some() && self.inner.config.cluster.enabled {
+            self.queue_presence_cleanup(&removed);
+        }
+        true
+    }
+
+    // Schedule distributed route cleanup for synchronous compatibility paths 为同步兼容路径安排分布式路由清理
+    fn spawn_presence_cleanup(&self, session: Session) {
+        if self.inner.cluster.is_none() || !self.inner.config.cluster.enabled {
+            return;
+        }
+        self.queue_presence_cleanup(&session);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let wing = self.clone();
+        runtime.spawn(async move {
+            let _ = wing.remove_queued_session_presence(&session).await;
+        });
+    }
+
+    fn close_removed_session(&self, session: &Session, cause: DisconnectCause) {
+        if matches!(&cause, DisconnectCause::OutboundQueueFull) {
+            self.inner.stats.record_queue_full_disconnect();
+        }
+        session.close(cause.close_reason());
+        self.emit_session_event(SessionEvent::Disconnected {
+            session: session.snapshot(),
+            cause,
+        });
+    }
+
+    async fn rollback_unaccepted_session(&self, session: &Session, reason: &str) {
+        let _ = self.inner.registry.remove(session);
+        session.close(reason);
+        let _ = self.remove_session_presence(session).await;
+    }
+
+    async fn remove_session_presence(&self, session: &Session) -> Result<()> {
+        if self.inner.cluster.is_some() && self.inner.config.cluster.enabled {
+            self.queue_presence_cleanup(session);
+        }
+        self.remove_queued_session_presence(session).await
+    }
+
+    // Replays must not recreate an obligation another cleanup already completed 重试不得重建其他清理已完成的责任
+    async fn remove_queued_session_presence(&self, session: &Session) -> Result<()> {
+        self.remove_queued_presence(session, false).await
+    }
+
+    async fn remove_queued_presence(&self, session: &Session, background: bool) -> Result<()> {
+        let entry = self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session.id())
+            .cloned();
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let _operation = if background {
+            // Background work skips busy routes rather than queueing behind explicit calls 后台跳过忙碌路由，不排队阻塞显式调用
+            let Ok(guard) = entry.operation.try_lock() else {
+                return Ok(());
+            };
+            if !entry.is_due() {
+                return Ok(());
+            }
+            guard
+        } else {
+            entry.operation.lock().await
+        };
+        if !self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(session.id())
+        {
+            return Ok(());
+        }
+        let _retry = entry.retry_on_drop();
         if let Some(cluster) = &self.inner.cluster {
             if self.inner.config.cluster.enabled {
-                cluster
-                    .presence
-                    .remove(session.user_id(), session.id())
-                    .await?;
+                for attempt in 0..PRESENCE_CLEANUP_ATTEMPTS {
+                    if attempt > 0 {
+                        self.inner.stats.record_presence_cleanup_retry();
+                    }
+                    let result = tokio::time::timeout(
+                        PRESENCE_CLEANUP_TIMEOUT,
+                        cluster.presence.remove(
+                            session.connection_type(),
+                            session.user_id(),
+                            session.id(),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(RustWingError::Timeout("presence cleanup")));
+                    match result {
+                        Ok(()) => {
+                            self.inner
+                                .pending_presence_cleanup
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(session.id());
+                            return Ok(());
+                        }
+                        Err(error) if attempt + 1 == PRESENCE_CLEANUP_ATTEMPTS => {
+                            self.inner
+                                .stats
+                                .record_presence_cleanup_failure(session.id(), &error);
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1)))
+                                .await
+                        }
+                    }
+                }
             }
         }
-
-        // Close the session after registry cleanup 在注册表清理后关闭会话
-        session.close("unregistered");
         Ok(())
+    }
+
+    fn queue_presence_cleanup(&self, session: &Session) {
+        self.inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(session.id().clone())
+            .or_insert_with(|| {
+                Arc::new(PendingPresenceCleanup::new(
+                    session.clone(),
+                    self.config().maintenance.interval,
+                ))
+            });
+    }
+
+    // Count exact routes still awaiting successful removal 统计仍等待成功删除的精确路由
+    pub fn pending_presence_cleanup_count(&self) -> usize {
+        self.inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    // Retry retained routes without repeating disconnect lifecycle events 重试保留的路由且不重复断开生命周期事件
+    pub async fn retry_presence_cleanup(&self) -> Result<usize> {
+        let sessions = self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .map(|entry| entry.session.clone())
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for session in &sessions {
+            if let Err(error) = self.remove_queued_session_presence(session).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(sessions.len()),
+        }
     }
 
     // Refresh activity and cluster presence 刷新活跃状态与集群在线状态
     pub async fn touch(&self, session: &Session) -> Result<()> {
-        // Update the local activity clock 更新本地活跃时间
         session.mark_active();
-        // Extend the distributed route when clustering is active 集群启用时延长分布式路由
         self.touch_presence(session).await?;
         Ok(())
     }
@@ -142,11 +735,8 @@ impl RustWing {
         session: &Session,
         client_heartbeat_time: Option<i64>,
     ) -> Result<HeartbeatAckData> {
-        // Persist heartbeat timestamps on the session 在会话上保存心跳时间戳
         session.mark_heartbeat(client_heartbeat_time);
-        // Keep the distributed route alive alongside the heartbeat 随心跳一起延长分布式路由
         self.touch_presence(session).await?;
-        // Read one consistent view for acknowledgement fields 读取一致快照用于确认字段
         let snapshot = session.snapshot();
         Ok(HeartbeatAckData {
             client_heartbeat_time: snapshot.client_heartbeat_time,
@@ -157,278 +747,8 @@ impl RustWing {
         })
     }
 
-    // Remove sessions that exceeded the inactivity timeout 移除超过不活跃超时的会话
-    pub async fn reap_inactive_sessions(&self) -> Result<usize> {
-        // Snapshot local sessions before awaiting unregister calls 等待注销前先获取本地会话快照
-        let sessions = self.all_sessions();
-        // Retain only sessions that crossed the configured inactivity threshold 仅保留超过配置阈值的会话
-        let inactive = sessions
-            .into_iter()
-            .filter(|session| session.is_inactive(self.inner.config.heartbeat_timeout))
-            .collect::<Vec<_>>();
-        // Unregister every stale session and count the removals 注销每个过期会话并统计数量
-        for session in &inactive {
-            self.unregister(session).await?;
-        }
-        Ok(inactive.len())
-    }
-
-    // Send one frame to a user locally or through the cluster 本地或经由集群向用户发送一帧
-    pub async fn send_to_user(
-        &self,
-        user_id: impl Into<UserId>,
-        frame: OutboundFrame,
-    ) -> Result<usize> {
-        // Normalize the user identifier before routing 在路由前归一化用户标识
-        let user_id = user_id.into();
-        // Prefer active sessions hosted by this node 优先使用当前节点上的活跃会话
-        let sent = self.send_local(&user_id, frame.clone())?;
-        if sent > 0 {
-            return Ok(sent);
-        }
-
-        // Stop when no cluster transport is configured 未配置集群传输时直接结束
-        let Some(cluster) = &self.inner.cluster else {
-            return Ok(0);
-        };
-        // Stop when cluster routing is disabled 未启用集群路由时直接结束
-        if !self.inner.config.cluster.enabled {
-            return Ok(0);
-        }
-
-        // Resolve the remote route for the target user 查询目标用户的远端路由
-        let routes = cluster.presence.locate(&user_id).await?;
-        // Publish once per remote node so one user message is not duplicated 同一用户消息对每个远端节点仅发布一次
-        let mut remote_nodes = HashSet::new();
-        for route in routes {
-            if route.node_id != self.inner.config.node_id {
-                remote_nodes.insert(route.node_id);
-            }
-        }
-        // Forward the frame to every node that owns one of the user's sessions 转发到拥有该用户会话的每个节点
-        for node_id in &remote_nodes {
-            cluster
-                .publisher
-                .publish(
-                    node_id,
-                    ClusterEnvelope::new(user_id.clone(), frame.clone()),
-                )
-                .await?;
-        }
-        Ok(remote_nodes.len())
-    }
-
-    // Broadcast a frame to every local session 向所有本地会话广播一帧
-    pub fn broadcast_local(&self, frame: OutboundFrame) -> Result<usize> {
-        // Snapshot the current local sessions 获取当前本地会话快照
-        let sessions = self.all_sessions();
-        // Count only successfully enqueued deliveries 仅统计成功入队的投递
-        let mut sent = 0;
-        for session in sessions {
-            if session.enqueue(frame.clone()).is_ok() {
-                sent += 1;
-            }
-        }
-        Ok(sent)
-    }
-
-    // Send a frame to every local session of one user 向某个用户的所有本地会话发送一帧
-    pub fn send_local(&self, user_id: &UserId, frame: OutboundFrame) -> Result<usize> {
-        // Snapshot the target user's local sessions 获取目标用户的本地会话快照
-        let sessions = self.sessions_for_user(user_id);
-        // Count only successfully enqueued deliveries 仅统计成功入队的投递
-        let mut sent = 0;
-        for session in sessions {
-            if session.enqueue(frame.clone()).is_ok() {
-                sent += 1;
-            }
-        }
-        Ok(sent)
-    }
-
-    // Look up one session by id 按标识查找一个会话
-    pub fn get_session(&self, session_id: &SessionId) -> Result<Option<Session>> {
-        // Read from the sharded session index 从分片会话索引读取
-        Ok(self
-            .inner
-            .registry
-            .by_session
-            .get(session_id)
-            .map(|session| session.value().clone()))
-    }
-
-    // List snapshots for one user's sessions 列出某个用户的会话快照
-    pub fn list_user_sessions(&self, user_id: &UserId) -> Result<Vec<SessionSnapshot>> {
-        Ok(self
-            .sessions_for_user(user_id)
-            .into_iter()
-            .map(|session| session.snapshot())
-            .collect())
-    }
-
-    // Count active local sessions 统计活跃本地会话
-    pub fn connection_count(&self) -> Result<usize> {
-        // Read the sharded session index length 读取分片会话索引长度
-        Ok(self.inner.registry.by_session.len())
-    }
-
-    // Deliver a received cluster envelope locally 在本地投递收到的集群信封
-    pub fn handle_cluster_envelope(&self, envelope: ClusterEnvelope) -> Result<usize> {
-        self.send_local(&envelope.user_id.clone(), envelope.into_frame())
-    }
-
     // Insert a session and return sessions displaced by policy 插入会话并返回被策略替换的会话
     fn insert_session(&self, session: Session) -> Vec<Session> {
-        // Mutate only the target user's shard while keeping both indexes aligned 只修改目标用户分片并保持两个索引一致
-        self.inner.registry.insert(
-            session,
-            self.inner.config.connection_policy == ConnectionPolicy::Single,
-        )
-    }
-
-    // Snapshot all local sessions for one user 获取某个用户的全部本地会话快照
-    fn sessions_for_user(&self, user_id: &UserId) -> Vec<Session> {
-        self.inner.registry.sessions_for_user(user_id)
-    }
-
-    // Snapshot every local session 获取所有本地会话快照
-    fn all_sessions(&self) -> Vec<Session> {
-        self.inner.registry.all_sessions()
-    }
-
-    // Register a distributed route for one session 为一个会话注册分布式路由
-    async fn register_presence(&self, session: &Session) -> Result<()> {
-        // Stop when no cluster integration exists 不存在集群集成时直接结束
-        let Some(cluster) = &self.inner.cluster else {
-            return Ok(());
-        };
-        // Stop when cluster routing is disabled 未启用集群路由时直接结束
-        if !self.inner.config.cluster.enabled {
-            return Ok(());
-        }
-
-        // Publish the current node as the route owner 发布当前节点为路由归属节点
-        cluster
-            .presence
-            .register(
-                Route {
-                    user_id: session.user_id().clone(),
-                    session_id: session.id().clone(),
-                    node_id: self.inner.config.node_id.clone(),
-                },
-                self.inner.config.cluster.route_ttl,
-            )
-            .await
-    }
-
-    // Refresh the distributed route for one session 刷新一个会话的分布式路由
-    async fn touch_presence(&self, session: &Session) -> Result<()> {
-        // Stop when no cluster integration exists 不存在集群集成时直接结束
-        let Some(cluster) = &self.inner.cluster else {
-            return Ok(());
-        };
-        // Stop when cluster routing is disabled 未启用集群路由时直接结束
-        if !self.inner.config.cluster.enabled {
-            return Ok(());
-        }
-
-        // Extend the current session route lifetime 延长当前会话路由生命周期
-        cluster
-            .presence
-            .touch(
-                session.user_id(),
-                session.id(),
-                self.inner.config.cluster.route_ttl,
-            )
-            .await
-    }
-}
-
-impl Registry {
-    // Insert a session and optionally replace existing user sessions 插入会话并按需替换用户旧会话
-    fn insert(&self, session: Session, replace_user: bool) -> Vec<Session> {
-        let user_id = session.user_id().clone();
-        let session_id = session.id().clone();
-
-        // Update one user's reverse index under the DashMap shard guard 在 DashMap 分片保护下更新单个用户反向索引
-        let replaced_ids = match self.by_user.entry(user_id.clone()) {
-            Entry::Occupied(mut entry) => {
-                let ids = entry.get_mut();
-                let replaced_ids = if replace_user {
-                    let replaced_ids = ids.iter().cloned().collect::<Vec<_>>();
-                    ids.clear();
-                    replaced_ids
-                } else {
-                    Vec::new()
-                };
-                ids.insert(session_id.clone());
-                replaced_ids
-            }
-            Entry::Vacant(entry) => {
-                let mut ids = HashSet::new();
-                ids.insert(session_id.clone());
-                entry.insert(ids);
-                Vec::new()
-            }
-        };
-
-        // Remove replaced sessions from the primary index after updating the user index 更新用户索引后移除被替换会话
-        let replaced = replaced_ids
-            .into_iter()
-            .filter_map(|id| self.by_session.remove(&id).map(|(_, session)| session))
-            .collect::<Vec<_>>();
-        // Store the new session in the primary index 将新会话写入主索引
-        self.by_session.insert(session_id, session);
-        replaced
-    }
-
-    // Remove one exact session from both indexes 从两个索引中移除一个精确会话
-    fn remove(&self, session: &Session) {
-        let user_id = session.user_id().clone();
-        let session_id = session.id().clone();
-
-        // Remove the session id from the user's reverse index 从用户反向索引中移除会话标识
-        let should_prune_user = match self.by_user.entry(user_id.clone()) {
-            Entry::Occupied(mut entry) => {
-                let ids = entry.get_mut();
-                ids.remove(&session_id);
-                ids.is_empty()
-            }
-            Entry::Vacant(_) => false,
-        };
-        // Drop empty user buckets after the entry guard is gone 在 entry guard 释放后清理空用户桶
-        if should_prune_user {
-            self.by_user.remove(&user_id);
-        }
-
-        // Remove the primary session record 删除主会话记录
-        self.by_session.remove(&session_id);
-    }
-
-    // Snapshot all local sessions for one user 获取某个用户的全部本地会话快照
-    fn sessions_for_user(&self, user_id: &UserId) -> Vec<Session> {
-        // Copy session ids before looking up sessions 先复制会话标识再查询会话
-        let session_ids = self
-            .by_user
-            .get(user_id)
-            .map(|ids| ids.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-
-        session_ids
-            .into_iter()
-            .filter_map(|id| {
-                self.by_session
-                    .get(&id)
-                    .map(|session| session.value().clone())
-            })
-            .collect()
-    }
-
-    // Snapshot every local session 获取所有本地会话快照
-    fn all_sessions(&self) -> Vec<Session> {
-        self.by_session
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.inner.registry.insert(session, &self.inner.config)
     }
 }

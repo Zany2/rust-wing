@@ -1,0 +1,36 @@
+# Example thresholds must be tuned to the application's traffic 示例阈值须按应用流量调整
+groups:
+  - name: rust-wing
+    rules:
+      - alert: RustWingScrapeUnavailable
+        expr: up{job="rust-wing"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustWing metrics unavailable / RustWing 指标不可采集"
+          description: "Check target reachability and x-api-key at {{ $labels.instance }}."
+      - alert: RustWingRuntimeDegraded
+        expr: rust_wing_runtime_status{state="degraded"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustWing dependency degraded / RustWing 依赖降级"
+          description: "Inspect lease and subscriber readiness at {{ $labels.instance }}."
+      - alert: RustWingPresenceCleanupBacklog
+        expr: rust_wing_pending_presence_cleanup > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustWing cleanup backlog / RustWing 路由清理积压"
+          description: "Inspect presence cleanup failures and backend recovery at {{ $labels.instance }}."
+      - alert: RustWingSlowConsumerDisconnects
+        expr: increase(rust_wing_outbound_queue_full_disconnects_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustWing slow consumers disconnected / RustWing 慢消费者断开"
+          description: "Check write failures, message rate and consumer throughput at {{ $labels.instance }}."
