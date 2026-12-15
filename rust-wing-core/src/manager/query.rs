@@ -4,6 +4,7 @@ use crate::identity::{ConnectionType, NodeId, SessionId, UserId};
 use crate::session::{Session, SessionSnapshot};
 
 use super::RustWing;
+use super::presence::presence_operation;
 
 impl RustWing {
     // Look up one session by id 按标识查找一个会话
@@ -70,7 +71,7 @@ impl RustWing {
         if !self.inner.config.cluster.enabled {
             return Ok(Vec::new());
         }
-        cluster.presence.list_nodes().await
+        presence_operation("presence node lookup", cluster.presence.list_nodes()).await
     }
 
     // List live routes in one connection system through the cluster store 列出集群存储中某个连接体系的活跃路由
@@ -84,7 +85,11 @@ impl RustWing {
         if !self.inner.config.cluster.enabled {
             return Ok(Vec::new());
         }
-        cluster.presence.list_routes(connection_type).await
+        presence_operation(
+            "presence route lookup",
+            cluster.presence.list_routes(connection_type),
+        )
+        .await
     }
 
     // List live routes across all connection systems through the cluster store 列出集群存储中全部连接体系的活跃路由
@@ -95,7 +100,7 @@ impl RustWing {
         if !self.inner.config.cluster.enabled {
             return Ok(Vec::new());
         }
-        cluster.presence.list_all_routes().await
+        presence_operation("presence route lookup", cluster.presence.list_all_routes()).await
     }
 
     // Snapshot all local sessions for one user 获取某个用户的全部本地会话快照

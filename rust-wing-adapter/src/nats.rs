@@ -5,6 +5,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::messaging::{ExternalMessageConsumerStats, process_external_message_payload};
+use crate::subscriber::NodeSubscriberState;
 use crate::{
     ManagedNodeSubscriber, NodePublisherAdapter, NodeSubscriberAdapter, NodeSubscriberStats,
     NodeSubscriberStatsSnapshot, NodeSubscriberStatus,
@@ -35,6 +36,8 @@ pub struct NatsNodeSubscriberAdapter {
     client: async_nats::Client,
     // Runtime subscriber configuration 运行期订阅配置
     config: NatsPublisherConfig,
+    // Broker connection events also gate admission during automatic reconnect 自动重连期间也通过消息组件连接事件限制接入
+    connection: watch::Receiver<bool>,
 }
 
 // Running NATS node subscriber handle 正在运行的 NATS 节点订阅句柄
@@ -138,10 +141,30 @@ impl NatsNodeSubscriberAdapter {
     // Connect the node subscriber to NATS 连接 NATS 节点订阅器
     pub async fn connect(config: NatsPublisherConfig) -> Result<Self> {
         config.validate()?;
-        let client = async_nats::connect(config.urls.clone())
+        let (connection_state, connection) = watch::channel(true);
+        let client = async_nats::ConnectOptions::new()
+            .event_callback(move |event| {
+                let connection_state = connection_state.clone();
+                async move {
+                    match event {
+                        async_nats::Event::Connected => {
+                            connection_state.send_replace(true);
+                        }
+                        async_nats::Event::Disconnected | async_nats::Event::Closed => {
+                            connection_state.send_replace(false);
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .connect(config.urls.clone())
             .await
             .map_err(|error| nats_error("connect nats node subscriber", error))?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            connection,
+        })
     }
 
     // Borrow the effective NATS subscriber configuration 借用当前 NATS 订阅配置
@@ -157,7 +180,8 @@ impl NatsNodeSubscriberAdapter {
     // Consume messages for one node until the subscription ends 为指定节点持续消费消息直到订阅结束
     pub async fn run_for_node(&self, node_id: NodeId, wing: RustWing) -> Result<()> {
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let (status_tx, _status_rx) = watch::channel(NodeSubscriberStatus::Starting);
+        let (status_tx, _status_rx) =
+            NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Starting);
         self.run_for_node_until_stop(
             node_id,
             wing,
@@ -177,7 +201,8 @@ impl NatsNodeSubscriberAdapter {
     pub fn spawn_for_node(&self, node_id: NodeId, wing: RustWing) -> NatsNodeSubscriberHandle {
         let subscriber = self.clone();
         let (stop, stop_rx) = watch::channel(false);
-        let (status_tx, status) = watch::channel(NodeSubscriberStatus::Starting);
+        let (status_tx, status) =
+            NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Starting);
         let stats = NodeSubscriberStats::default();
         let task_stats = stats.clone();
         let task = tokio::spawn(async move {
@@ -205,12 +230,19 @@ impl NatsNodeSubscriberAdapter {
         node_id: NodeId,
         wing: RustWing,
     ) -> Result<NatsNodeSubscriberHandle> {
+        wing.set_node_subscriber_ready(false);
         let subscriber = self.subscribe_for_node(&node_id).await?;
         let (stop, stop_rx) = watch::channel(false);
-        let (status_tx, status) = watch::channel(NodeSubscriberStatus::Running);
+        let initial_status = if *self.connection.borrow() {
+            NodeSubscriberStatus::Running
+        } else {
+            NodeSubscriberStatus::Reconnecting
+        };
+        let (status_tx, status) = NodeSubscriberState::channel(&wing, initial_status);
         let stats = NodeSubscriberStats::default();
         let task = tokio::spawn(Self::consume_subscription(
             subscriber,
+            self.connection.clone(),
             wing,
             stop_rx,
             status_tx,
@@ -230,18 +262,26 @@ impl NatsNodeSubscriberAdapter {
         node_id: NodeId,
         wing: RustWing,
         stop_rx: watch::Receiver<bool>,
-        status: watch::Sender<NodeSubscriberStatus>,
+        status: NodeSubscriberState,
         stats: NodeSubscriberStats,
     ) -> Result<()> {
         let subscriber = match self.subscribe_for_node(&node_id).await {
             Ok(subscriber) => subscriber,
             Err(error) => {
                 stats.record_consume_failed();
-                let _ = status.send(NodeSubscriberStatus::Failed(error.to_string()));
+                status.send(NodeSubscriberStatus::Failed(error.to_string()));
                 return Err(error);
             }
         };
-        Self::consume_subscription(subscriber, wing, stop_rx, status, stats).await
+        Self::consume_subscription(
+            subscriber,
+            self.connection.clone(),
+            wing,
+            stop_rx,
+            status,
+            stats,
+        )
+        .await
     }
 
     // Create a NATS subscription for one node 创建指定节点的 NATS 订阅
@@ -263,19 +303,34 @@ impl NatsNodeSubscriberAdapter {
     // Consume one established NATS subscription 消费一个已经建立的 NATS 订阅
     async fn consume_subscription(
         mut subscriber: async_nats::Subscriber,
+        mut connection: watch::Receiver<bool>,
         wing: RustWing,
         mut stop_rx: watch::Receiver<bool>,
-        status: watch::Sender<NodeSubscriberStatus>,
+        status: NodeSubscriberState,
         stats: NodeSubscriberStats,
     ) -> Result<()> {
-        let _ = status.send(NodeSubscriberStatus::Running);
+        status.send(if *connection.borrow_and_update() {
+            NodeSubscriberStatus::Running
+        } else {
+            NodeSubscriberStatus::Reconnecting
+        });
         loop {
             tokio::select! {
+                changed = connection.changed() => {
+                    if changed.is_err() {
+                        return Err(RustWingError::Cluster("nats connection event stream ended".into()));
+                    }
+                    status.send(if *connection.borrow_and_update() {
+                        NodeSubscriberStatus::Running
+                    } else {
+                        NodeSubscriberStatus::Reconnecting
+                    });
+                }
                 message = subscriber.next() => {
                     let Some(message) = message else {
                         stats.record_consume_failed();
                         let error = RustWingError::Cluster("nats node subscription ended".into());
-                        let _ = status.send(NodeSubscriberStatus::Failed(error.to_string()));
+                        status.send(NodeSubscriberStatus::Failed(error.to_string()));
                         return Err(error);
                     };
                     stats.record_received();
@@ -292,7 +347,7 @@ impl NatsNodeSubscriberAdapter {
                 }
                 changed = stop_rx.changed() => {
                     if changed.is_err() || *stop_rx.borrow() {
-                        let _ = status.send(NodeSubscriberStatus::Stopped);
+                        status.send(NodeSubscriberStatus::Stopped);
                         return Ok(());
                     }
                 }
@@ -313,18 +368,26 @@ impl NatsNodeSubscriberHandle {
     }
 
     // Ask the subscriber task to stop and wait for it 请求订阅任务停止并等待结束
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
         let _ = self.stop.send(true);
-        self.task
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
             .await
+            .map_err(|_| RustWingError::Timeout("node subscriber shutdown"))?
             .map_err(|error| RustWingError::Cluster(format!("nats subscriber task: {error}")))?
     }
 
     // Wait for the subscriber task to finish without sending a stop signal 等待订阅任务自行结束且不发送停止信号
-    pub async fn join(self) -> Result<()> {
-        self.task
+    pub async fn join(mut self) -> Result<()> {
+        (&mut self.task)
             .await
             .map_err(|error| RustWingError::Cluster(format!("nats subscriber task: {error}")))?
+    }
+}
+
+// Dropping or cancelling shutdown must not detach the subscriber task 释放句柄或取消关闭不得遗留订阅任务
+impl Drop for NatsNodeSubscriberHandle {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

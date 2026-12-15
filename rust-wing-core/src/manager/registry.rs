@@ -1,6 +1,7 @@
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::Bound::{Excluded, Included};
 use std::sync::{Mutex, MutexGuard};
 
 use dashmap::DashMap;
@@ -19,12 +20,25 @@ pub(super) struct Registry {
     pub(super) by_session: DashMap<SessionId, Session>,
     // Reverse index from connection-user pairs to session ids 连接体系用户组合到会话标识的反向索引
     by_user: DashMap<UserRouteKey, HashSet<SessionId>>,
+    // Cross-system references keep metric scrapes independent of session count 跨体系引用计数使指标采集不依赖会话总量
+    user_references: DashMap<UserId, usize>,
     // Reverse index from connection-user-client triples to session ids 连接体系用户客户端组合到会话标识的反向索引
     by_client: DashMap<ClientRouteKey, HashSet<SessionId>>,
+    // Ordered ids and a stable cursor bound maintenance work to the requested batch 有序标识与稳定游标将维护开销限制在请求批次内
+    maintenance: Mutex<MaintenanceIndex>,
     // Short critical sections protecting all indexes for one user 保护单个用户全部索引的短临界区
     mutation_locks: Box<[Mutex<()>]>,
     // Async operations serialized for one user 同一用户串行化的异步操作
     operation_locks: Box<[tokio::sync::Mutex<()>]>,
+}
+
+// Keep the cursor valid even when its session is removed 游标对应会话被删除后仍可继续扫描
+#[derive(Default)]
+struct MaintenanceIndex {
+    ids: BTreeSet<SessionId>,
+    cursor: Option<SessionId>,
+    // New connections join the next cycle so continuous arrivals cannot postpone revisits 新连接加入下一轮，避免持续接入推迟已有会话复查
+    cycle_end: Option<SessionId>,
 }
 
 // User routing key scoped by connection system 按连接体系隔离的用户路由键
@@ -142,50 +156,65 @@ impl Registry {
 
     // Count unique users across local sessions 统计本地会话中的去重用户数
     pub(super) fn user_count(&self) -> usize {
-        self.by_session
-            .iter()
-            .map(|entry| entry.value().user_id().clone())
-            .collect::<HashSet<_>>()
-            .len()
+        self.user_references.len()
     }
 
-    // Snapshot a bounded session window for sharded maintenance 为分片维护获取有界会话窗口
-    pub(super) fn session_window(&self, start: usize, limit: usize) -> Vec<Session> {
+    // Seek directly into a fixed scan cycle and visit at most limit ids 直接定位到固定扫描轮次中，最多访问 limit 个标识
+    pub(super) fn next_maintenance_sessions(&self, limit: usize) -> Vec<Session> {
         if limit == 0 {
             return Vec::new();
         }
-        let total = self.by_session.len();
-        if total == 0 {
-            return Vec::new();
-        }
-
-        let start = start % total;
-        let target = limit.min(total);
-        let mut sessions = Vec::with_capacity(target);
-
-        let mut index = 0;
-        for entry in self.by_session.iter() {
-            if index >= start {
-                sessions.push(entry.value().clone());
-                if sessions.len() == target {
-                    return sessions;
-                }
+        let ids = {
+            let mut maintenance = self
+                .maintenance
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(end) = maintenance
+                .cycle_end
+                .clone()
+                .or_else(|| maintenance.ids.last().cloned())
+            else {
+                maintenance.cursor = None;
+                return Vec::new();
+            };
+            maintenance.cycle_end = Some(end.clone());
+            let ids = match &maintenance.cursor {
+                Some(cursor) => maintenance
+                    .ids
+                    .range((Excluded(cursor), Included(&end)))
+                    .take(limit)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                None => maintenance
+                    .ids
+                    .range(..=&end)
+                    .take(limit)
+                    .cloned()
+                    .collect(),
+            };
+            let finished = ids.last().is_none_or(|last| {
+                maintenance
+                    .ids
+                    .range((Excluded(last), Included(&end)))
+                    .next()
+                    .is_none()
+            });
+            if finished {
+                maintenance.cursor = None;
+                maintenance.cycle_end = None;
+            } else {
+                maintenance.cursor = ids.last().cloned();
             }
-            index += 1;
-        }
-
-        if sessions.len() < target {
-            let mut index = 0;
-            for entry in self.by_session.iter() {
-                if index >= start || sessions.len() == target {
-                    break;
-                }
-                sessions.push(entry.value().clone());
-                index += 1;
-            }
-        }
-
-        sessions
+            ids
+        };
+        // Release the maintenance lock before acquiring any DashMap shard 读取 DashMap 分片前释放维护锁
+        ids.into_iter()
+            .filter_map(|id| {
+                self.by_session
+                    .get(&id)
+                    .map(|session| session.value().clone())
+            })
+            .collect()
     }
 
     // List sessions in one connection system 列出某个连接体系中的全部会话
@@ -234,13 +263,23 @@ impl Registry {
         client_key: ClientRouteKey,
         session_id: SessionId,
     ) {
-        self.by_user
+        let user_id = user_key.user_id.clone();
+        let inserted = self
+            .by_user
             .entry(user_key)
             .or_default()
             .insert(session_id.clone());
+        if inserted {
+            *self.user_references.entry(user_id).or_default() += 1;
+        }
         self.by_client
             .entry(client_key)
             .or_default()
+            .insert(session_id.clone());
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ids
             .insert(session_id);
     }
 
@@ -276,6 +315,18 @@ impl Registry {
         if should_prune_client {
             self.by_client.remove(&client_key);
         }
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ids
+            .remove(&session_id);
+        if let Entry::Occupied(mut entry) = self.user_references.entry(session.user_id().clone()) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 }
 
@@ -284,7 +335,9 @@ impl Default for Registry {
         Self {
             by_session: DashMap::new(),
             by_user: DashMap::new(),
+            user_references: DashMap::new(),
             by_client: DashMap::new(),
+            maintenance: Mutex::new(MaintenanceIndex::default()),
             mutation_locks: (0..USER_LOCK_SHARDS)
                 .map(|_| Mutex::new(()))
                 .collect::<Vec<_>>()
@@ -341,5 +394,179 @@ impl ClientRouteKey {
             user_id: session.user_id().clone(),
             client_id: session.client_id().cloned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Registry;
+    use crate::{AcceptedSession, ConnectionPolicy, Identity, NodeId, RustWingConfig, SessionId};
+
+    // One user remains unique across systems, repeated inserts, and policy replacements 同一用户跨体系、重复插入及策略替换后仍只计一次
+    #[test]
+    fn user_counts_follow_exact_session_lifetimes() {
+        let registry = Registry::default();
+        let config = RustWingConfig::default()
+            .with_default_connection_policy(ConnectionPolicy::MultiSession);
+        let make = |system, user| {
+            AcceptedSession::new(NodeId::from("node"), Identity::new(system, user), 8)
+        };
+        let first = make("default", "alice");
+        let game = make("game", "alice");
+        let bob = make("default", "bob");
+        for session in [&first.session, &game.session, &bob.session, &first.session] {
+            registry.insert(session.clone(), &config);
+        }
+        assert_eq!(registry.user_count(), 2);
+        registry.remove(&first.session).unwrap();
+        assert_eq!(registry.user_count(), 2);
+        let replacement = make("game", "alice");
+        assert_eq!(
+            registry
+                .insert(replacement.session.clone(), &RustWingConfig::default())
+                .len(),
+            1
+        );
+        assert_eq!(registry.user_count(), 2);
+        assert!(registry.remove(&game.session).is_none());
+        registry.remove(&replacement.session).unwrap();
+        assert_eq!(registry.user_count(), 1);
+        registry.remove(&bob.session).unwrap();
+        assert_eq!(registry.user_count(), 0);
+    }
+
+    // Different connection-system locks must still coordinate the global user count 不同连接体系的锁仍必须正确协调全局用户计数
+    #[test]
+    fn user_counts_survive_concurrent_cross_system_changes() {
+        let registry = std::sync::Arc::new(Registry::default());
+        let mut tasks = Vec::new();
+        for system in 0..8 {
+            let registry = registry.clone();
+            tasks.push(std::thread::spawn(move || {
+                let config = RustWingConfig::default()
+                    .with_default_connection_policy(ConnectionPolicy::MultiSession);
+                (0..32)
+                    .map(|user| {
+                        let accepted = AcceptedSession::new(
+                            NodeId::from("node"),
+                            Identity::new(format!("system-{system}"), format!("user-{user}")),
+                            8,
+                        );
+                        registry.insert(accepted.session.clone(), &config);
+                        accepted
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let batches = tasks
+            .into_iter()
+            .map(|task| task.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(registry.user_count(), 32);
+        let tasks = batches
+            .into_iter()
+            .map(|sessions| {
+                let registry = registry.clone();
+                std::thread::spawn(move || {
+                    for accepted in sessions {
+                        registry.remove(&accepted.session).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            task.join().unwrap();
+        }
+        assert_eq!(registry.user_count(), 0);
+    }
+
+    fn insert_users(registry: &Registry, count: usize) -> Vec<AcceptedSession> {
+        let config = RustWingConfig::default()
+            .with_default_connection_policy(ConnectionPolicy::MultiSession);
+        let mut sessions = (0..count)
+            .map(|index| {
+                let accepted = AcceptedSession::new(
+                    NodeId::from("node-a"),
+                    Identity::default_connection(format!("user-{index}")),
+                    8,
+                );
+                registry.insert(accepted.session.clone(), &config);
+                accepted
+            })
+            .collect::<Vec<_>>();
+        sessions.sort_by(|left, right| left.session.id().cmp(right.session.id()));
+        sessions
+    }
+
+    // Every cycle covers existing ids once and never exceeds its batch limit 每轮完整覆盖已有标识且不超过批次上限
+    #[test]
+    fn maintenance_batches_cover_each_session_once() {
+        let registry = Registry::default();
+        let sessions = insert_users(&registry, 7);
+        assert!(registry.next_maintenance_sessions(0).is_empty());
+        let expected = sessions
+            .iter()
+            .map(|accepted| accepted.session.id().clone())
+            .collect::<Vec<_>>();
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            let batch = registry.next_maintenance_sessions(3);
+            assert!(batch.len() <= 3);
+            visited.extend(batch.into_iter().map(|session| session.id().clone()));
+        }
+        assert_eq!(visited, expected);
+        assert_eq!(registry.next_maintenance_sessions(1)[0].id(), &expected[0]);
+    }
+
+    // Removed cursors remain usable and policy replacements leave no maintenance ghosts 游标删除后仍可继续，策略替换不遗留维护条目
+    #[test]
+    fn maintenance_handles_removal_and_replacement() {
+        let registry = Registry::default();
+        let sessions = insert_users(&registry, 4);
+        let first = registry.next_maintenance_sessions(1).pop().unwrap();
+        registry.remove(&first).unwrap();
+        let remaining = registry.next_maintenance_sessions(10);
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.iter().all(|session| session.id() != first.id()));
+        let replaced = &sessions[1].session;
+        let new = AcceptedSession::new(
+            NodeId::from("node-a"),
+            Identity::default_connection(replaced.user_id().clone()),
+            8,
+        );
+        assert_eq!(
+            registry
+                .insert(new.session.clone(), &RustWingConfig::default())
+                .len(),
+            1
+        );
+        let ids = registry
+            .next_maintenance_sessions(10)
+            .into_iter()
+            .map(|session| session.id().clone())
+            .collect::<Vec<_>>();
+        assert!(ids.contains(new.session.id()));
+        assert!(!ids.contains(replaced.id()));
+        for session in registry.all_sessions() {
+            registry.remove(&session);
+        }
+        assert!(registry.next_maintenance_sessions(10).is_empty());
+        assert!(registry.maintenance.lock().unwrap().ids.is_empty());
+    }
+
+    // Continuous new tail ids cannot postpone revisiting older sessions 持续新增尾部标识不能推迟旧会话复查
+    #[test]
+    fn maintenance_finishes_cycle_while_connections_arrive() {
+        let registry = Registry::default();
+        let sessions = insert_users(&registry, 3);
+        let first: SessionId = registry.next_maintenance_sessions(1)[0].id().clone();
+        assert_eq!(&first, sessions[0].session.id());
+        let mut arrivals = Vec::new();
+        for _ in 0..2 {
+            arrivals.extend(insert_users(&registry, 10));
+            assert_ne!(registry.next_maintenance_sessions(1)[0].id(), &first);
+        }
+        arrivals.extend(insert_users(&registry, 10));
+        assert_eq!(registry.next_maintenance_sessions(1)[0].id(), &first);
     }
 }

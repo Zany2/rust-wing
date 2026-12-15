@@ -1,8 +1,10 @@
 use async_trait::async_trait;
 use rust_wing_core::{
     ClusterEnvelope, NodeId, Result, RuntimeHealth, RuntimeStatus, RustWing, RustWingConfig,
+    RustWingError,
 };
 use serde::Serialize;
+use std::future::Future;
 
 #[cfg(feature = "kafka")]
 use crate::{KafkaNodePublisherAdapter, KafkaNodeSubscriberAdapter, KafkaPublisherConfig};
@@ -122,19 +124,17 @@ impl DistributedRustWing {
         config: RustWingConfig,
         runtime_config: DistributedRuntimeConfig,
     ) -> Result<Self> {
+        // Validate the effective cluster settings before acquiring backend resources 获取后端资源前校验实际生效的集群配置
+        let config = config.with_cluster_enabled(true).normalized();
+        config.validate()?;
         runtime_config.validate()?;
         let presence = RedisPresenceAdapter::connect(runtime_config.presence).await?;
         let transport = DistributedTransportParts::connect(runtime_config.transport).await?;
         let wing = rust_wing_from_adapters(config, presence, transport.publisher).await?;
 
-        let subscriber = match transport.subscriber.start_current_node(wing.clone()).await {
-            Ok(subscriber) => subscriber,
-            Err(error) => {
-                // Release the lease acquired before subscriber startup failed 订阅任务启动失败时释放此前获取的节点租约
-                let _ = wing.shutdown().await;
-                return Err(error);
-            }
-        };
+        let subscriber =
+            start_runtime_subscriber(&wing, transport.subscriber.start_current_node(wing.clone()))
+                .await?;
 
         Ok(Self { wing, subscriber })
     }
@@ -182,14 +182,70 @@ impl DistributedRustWing {
     }
 }
 
+// Retain rollback ownership while subscription setup or rollback can be cancelled 订阅准备或回滚可能被取消期间保留清理责任
+struct PendingRuntimeStartup(Option<RustWing>);
+
+impl Drop for PendingRuntimeStartup {
+    fn drop(&mut self) {
+        if let Some(wing) = self.0.take() {
+            wing.set_node_subscriber_ready(false);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = wing.shutdown().await;
+                });
+            }
+        }
+    }
+}
+
+// Share startup rollback across Redis and selectable transports 在 Redis 与可选传输之间共享启动回滚
+pub(crate) async fn start_runtime_subscriber<T>(
+    wing: &RustWing,
+    start: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut pending = PendingRuntimeStartup(Some(wing.clone()));
+    wing.set_node_subscriber_ready(false);
+    match start.await {
+        Ok(subscriber) => {
+            pending.0 = None;
+            Ok(subscriber)
+        }
+        Err(error) => {
+            let cleanup = wing.shutdown().await;
+            pending.0 = None;
+            Err(combine_startup_failure(error, cleanup))
+        }
+    }
+}
+
+fn combine_startup_failure(error: RustWingError, cleanup: Result<usize>) -> RustWingError {
+    match cleanup {
+        Ok(_) => error,
+        Err(cleanup) => RustWingError::Cluster(format!(
+            "subscriber startup failed: {error}; startup rollback failed: {cleanup}"
+        )),
+    }
+}
+
 // Keep node delivery available until core sessions, routes, and leases are drained 保持节点投递直到核心会话、路由和租约完成清理
 pub(crate) async fn shutdown_managed_runtime(
     wing: RustWing,
     subscriber: Box<dyn ManagedNodeSubscriber>,
 ) -> Result<usize> {
     let core_result = wing.shutdown().await;
-    let subscriber_result = subscriber.shutdown().await;
+    let subscriber_result =
+        shutdown_subscriber(subscriber, std::time::Duration::from_secs(10)).await;
     combine_shutdown_results(core_result, subscriber_result)
+}
+
+// Custom subscribers also receive a bounded shutdown deadline 自定义订阅器也受关闭期限约束
+async fn shutdown_subscriber(
+    subscriber: Box<dyn ManagedNodeSubscriber>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, subscriber.shutdown())
+        .await
+        .map_err(|_| rust_wing_core::RustWingError::Timeout("node subscriber shutdown"))?
 }
 
 // Preserve single failures and retain both errors when both shutdown stages fail 保留单侧错误并在双侧失败时汇总两项错误
@@ -213,7 +269,10 @@ fn aggregate_runtime_status(
     subscriber_status: &NodeSubscriberStatus,
 ) -> RuntimeStatus {
     match core_status {
-        RuntimeStatus::Starting | RuntimeStatus::Stopping | RuntimeStatus::Stopped => core_status,
+        RuntimeStatus::Starting
+        | RuntimeStatus::Draining
+        | RuntimeStatus::Stopping
+        | RuntimeStatus::Stopped => core_status,
         RuntimeStatus::Degraded => RuntimeStatus::Degraded,
         RuntimeStatus::Running => match subscriber_status {
             NodeSubscriberStatus::Running => RuntimeStatus::Running,
@@ -345,6 +404,27 @@ mod tests {
         assert!(matches!(config.transport, NodeTransportConfig::Redis(_)));
     }
 
+    // Core cluster settings fail before any backend connection 核心集群配置会在连接任何后端前失败
+    #[tokio::test]
+    async fn runtime_rejects_invalid_core_before_connecting() {
+        let config =
+            RustWingConfig::default().with_cluster_route_ttl(std::time::Duration::from_secs(30));
+        let runtime_config = DistributedRuntimeConfig::new(
+            RedisPresenceConfig::new("redis://127.0.0.1:0"),
+            RedisPublisherConfig::new("redis://127.0.0.1:0"),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            DistributedRustWing::connect(config, runtime_config),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Ok(Err(RustWingError::InvalidConfig(message))) if message.contains("route_ttl")
+        ));
+    }
+
     // NATS can be selected independently from Redis presence NATS 可独立于 Redis 在线路由进行选择
     #[cfg(feature = "nats")]
     #[test]
@@ -447,6 +527,160 @@ mod tests {
             NodeSubscriberStatus::Failed(message) if message == "subscriber failed"
         ));
         assert!(!runtime.is_ready());
+    }
+
+    struct StalledSubscriber;
+
+    // Cancellation during subscription setup drains the already-started core 订阅准备期间取消会清理已经启动的核心
+    #[tokio::test]
+    async fn cancelled_subscriber_startup_shuts_down_core() {
+        let wing = RustWing::with_cluster_checked(
+            RustWingConfig::default().with_cluster_enabled(true),
+            Some(rust_wing_core::Cluster::new(
+                rust_wing_core::MemoryPresenceStore::new(),
+                rust_wing_core::cluster::NoopPublisher,
+            )),
+        )
+        .await
+        .unwrap();
+        let accepted = wing.accept_user("alice").await.unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let starting_wing = wing.clone();
+        let starting_signal = started.clone();
+        let starting = tokio::spawn(async move {
+            super::start_runtime_subscriber(&starting_wing, async {
+                starting_signal.notify_one();
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        assert!(!wing.is_ready());
+        starting.abort();
+        assert!(starting.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while wing.runtime_status() != RuntimeStatus::Stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(accepted.session.is_closed());
+        assert!(wing.list_all_cluster_routes().await.unwrap().is_empty());
+        assert!(!wing.health().maintenance_running);
+    }
+
+    // Successful setup transfers ownership without scheduling cleanup 准备成功时转交归属而不调度清理
+    #[tokio::test]
+    async fn successful_subscriber_startup_disarms_cleanup() {
+        let wing = RustWing::new(RustWingConfig::default());
+        let accepted = wing.accept_user("alice").await.unwrap();
+        super::start_runtime_subscriber(&wing, async {
+            wing.set_node_subscriber_ready(true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        assert!(wing.is_ready());
+        assert!(!accepted.session.is_closed());
+        wing.shutdown().await.unwrap();
+    }
+
+    // An explicit setup failure completes rollback before returning 显式准备失败会在返回前完成回滚
+    #[tokio::test]
+    async fn failed_subscriber_startup_shuts_down_core() {
+        let wing = RustWing::new(RustWingConfig::default());
+        let accepted = wing.accept_user("alice").await.unwrap();
+        let result = super::start_runtime_subscriber(&wing, async {
+            Err::<(), _>(RustWingError::InvalidConfig("subscription failed".into()))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(RustWingError::InvalidConfig(message)) if message == "subscription failed")
+        );
+        assert_eq!(wing.runtime_status(), RuntimeStatus::Stopped);
+        assert!(accepted.session.is_closed());
+    }
+
+    // Cancellation while rollback is waiting must continue cleanup 回滚等待时取消仍必须继续清理
+    #[tokio::test]
+    async fn cancelled_startup_rollback_keeps_draining_core() {
+        let wing = RustWing::new(RustWingConfig::default());
+        let accepted = wing.accept_user("alice").await.unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let transport_release = release.clone();
+        let transport = wing
+            .spawn_session_transport(&accepted.session, async move {
+                transport_release.notified().await;
+            })
+            .unwrap();
+        let starting_wing = wing.clone();
+        let starting = tokio::spawn(async move {
+            super::start_runtime_subscriber(&starting_wing, async {
+                Err::<(), _>(RustWingError::Cluster("subscription failed".into()))
+            })
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while wing.runtime_status() != RuntimeStatus::Stopping {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        starting.abort();
+        assert!(starting.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        transport.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while wing.runtime_status() != RuntimeStatus::Stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // Preserve both causes instead of discarding a failed rollback 保留两项原因而不是丢弃回滚失败
+    #[test]
+    fn subscriber_startup_retains_cleanup_error() {
+        let error = super::combine_startup_failure(
+            RustWingError::InvalidConfig("subscription failed".into()),
+            Err(RustWingError::Cluster("lease removal failed".into())),
+        )
+        .to_string();
+        assert!(error.contains("subscription failed"));
+        assert!(error.contains("lease removal failed"));
+    }
+
+    #[async_trait]
+    impl ManagedNodeSubscriber for StalledSubscriber {
+        fn status(&self) -> NodeSubscriberStatus {
+            NodeSubscriberStatus::Running
+        }
+        fn stats(&self) -> NodeSubscriberStatsSnapshot {
+            NodeSubscriberStatsSnapshot::default()
+        }
+        async fn shutdown(self: Box<Self>) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    // Custom subscriber shutdown cannot hang the managed runtime 自定义订阅器关闭不能无限阻塞托管运行时
+    #[tokio::test]
+    async fn stalled_subscriber_shutdown_times_out() {
+        let result = super::shutdown_subscriber(
+            Box::new(StalledSubscriber),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(RustWingError::Timeout("node subscriber shutdown"))
+        ));
     }
 
     // Dual shutdown failures retain both causes 双侧关闭失败会保留两项错误原因

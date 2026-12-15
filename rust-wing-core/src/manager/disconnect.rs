@@ -6,6 +6,7 @@ use crate::identity::{ClientId, ConnectionType, SessionId, UserId};
 use crate::lifecycle::DisconnectCause;
 use crate::protocol::OutboundFrame;
 
+use super::presence::presence_operation;
 use super::registry::ClientRouteKey;
 use super::{DeliveryReport, RustWing};
 
@@ -129,22 +130,33 @@ impl RustWing {
             return Ok(DeliveryReport::default());
         }
 
-        let Some(route) = cluster.presence.locate_session(session_id).await? else {
+        let Some(route) = presence_operation(
+            "presence session lookup",
+            cluster.presence.locate_session(session_id),
+        )
+        .await?
+        else {
             return Ok(DeliveryReport::default());
         };
         if route.node_id == self.inner.config.node_id {
-            cluster
-                .presence
-                .remove(&route.connection_type, &route.user_id, &route.session_id)
-                .await?;
+            presence_operation(
+                "presence route removal",
+                cluster
+                    .presence
+                    .remove(&route.connection_type, &route.user_id, &route.session_id),
+            )
+            .await?;
             return Ok(DeliveryReport::default());
         }
 
         self.publish_disconnect(&route, reason, cause).await?;
-        cluster
-            .presence
-            .remove(&route.connection_type, &route.user_id, &route.session_id)
-            .await?;
+        presence_operation(
+            "presence route removal",
+            cluster
+                .presence
+                .remove(&route.connection_type, &route.user_id, &route.session_id),
+        )
+        .await?;
         let report = DeliveryReport {
             local_sessions: 0,
             remote_nodes: 1,
@@ -289,7 +301,11 @@ impl RustWing {
             return Ok(0);
         }
 
-        let routes = cluster.presence.locate(connection_type, user_id).await?;
+        let routes = presence_operation(
+            "presence user lookup",
+            cluster.presence.locate(connection_type, user_id),
+        )
+        .await?;
         let mut remote_nodes = HashSet::new();
         for route in routes {
             if let Some(expected_client_id) = &client_id {
@@ -301,20 +317,28 @@ impl RustWing {
                 if let Some(session) = self.get_session(&route.session_id)? {
                     self.unregister_with_cause(&session, cause.clone()).await?;
                 } else {
-                    cluster
-                        .presence
-                        .remove(&route.connection_type, &route.user_id, &route.session_id)
-                        .await?;
+                    presence_operation(
+                        "presence route removal",
+                        cluster.presence.remove(
+                            &route.connection_type,
+                            &route.user_id,
+                            &route.session_id,
+                        ),
+                    )
+                    .await?;
                 }
                 continue;
             }
 
             self.publish_disconnect(&route, reason.clone(), cause.clone())
                 .await?;
-            cluster
-                .presence
-                .remove(&route.connection_type, &route.user_id, &route.session_id)
-                .await?;
+            presence_operation(
+                "presence route removal",
+                cluster
+                    .presence
+                    .remove(&route.connection_type, &route.user_id, &route.session_id),
+            )
+            .await?;
             remote_nodes.insert(route.node_id);
         }
         Ok(remote_nodes.len())
@@ -331,10 +355,13 @@ impl RustWing {
         if !self.inner.config.cluster.enabled {
             return Ok(Vec::new());
         }
-        match connection_type {
-            Some(connection_type) => cluster.presence.list_routes(connection_type).await,
-            None => cluster.presence.list_all_routes().await,
-        }
+        presence_operation("presence route lookup", async {
+            match connection_type {
+                Some(connection_type) => cluster.presence.list_routes(connection_type).await,
+                None => cluster.presence.list_all_routes().await,
+            }
+        })
+        .await
     }
 
     // Disconnect already selected remote routes 断开已经筛选出的远端路由
@@ -357,20 +384,28 @@ impl RustWing {
                 if let Some(session) = self.get_session(&route.session_id)? {
                     self.unregister_with_cause(&session, cause.clone()).await?;
                 } else {
-                    cluster
-                        .presence
-                        .remove(&route.connection_type, &route.user_id, &route.session_id)
-                        .await?;
+                    presence_operation(
+                        "presence route removal",
+                        cluster.presence.remove(
+                            &route.connection_type,
+                            &route.user_id,
+                            &route.session_id,
+                        ),
+                    )
+                    .await?;
                 }
                 continue;
             }
 
             self.publish_disconnect(&route, reason.clone(), cause.clone())
                 .await?;
-            cluster
-                .presence
-                .remove(&route.connection_type, &route.user_id, &route.session_id)
-                .await?;
+            presence_operation(
+                "presence route removal",
+                cluster
+                    .presence
+                    .remove(&route.connection_type, &route.user_id, &route.session_id),
+            )
+            .await?;
             remote_nodes.insert(route.node_id);
         }
         Ok(remote_nodes.len())

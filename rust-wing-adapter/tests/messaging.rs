@@ -142,3 +142,85 @@ async fn external_payload_processing_updates_consumer_stats() {
     assert_eq!(snapshot.decode_failed, 1);
     assert_eq!(snapshot.deliver_failed, 0);
 }
+
+// No accepted target is a failed delivery rather than a decoded-message success 没有目标接受消息时应计为投递失败而不是解析成功
+#[tokio::test]
+async fn external_message_without_recipient_is_not_delivered() {
+    let wing = RustWing::new(RustWingConfig::default());
+    let stats = ExternalMessageConsumerStats::default();
+    let message = ExternalMessage::text(ExternalMessageTarget::user("missing"), "hello");
+    let report =
+        process_external_message_payload(&wing, &stats, serde_json::to_vec(&message).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(report.delivered(), 0);
+    assert_eq!(stats.snapshot().delivered, 0);
+    assert_eq!(stats.snapshot().deliver_failed, 1);
+    wing.shutdown().await.unwrap();
+}
+
+// A locally accepted frame plus a failed remote publish is not counted as complete success 本地接受但远端发布失败时不计为完整成功
+#[tokio::test]
+async fn external_message_partial_publish_is_not_counted_as_success() {
+    use rust_wing_adapter::{MemoryPresenceAdapter, PresenceStoreAdapter, rust_wing_from_adapters};
+    use rust_wing_core::{ConnectionType, NodeId, Route};
+    use std::time::Duration;
+
+    let presence = MemoryPresenceAdapter::new();
+    presence
+        .register_node(
+            &NodeId::from("remote"),
+            "remote-instance",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    presence
+        .register(
+            Route {
+                connection_type: ConnectionType::default(),
+                user_id: "alice".into(),
+                client_id: Some("remote-browser".into()),
+                session_id: "remote-session".into(),
+                node_id: "remote".into(),
+            },
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let wing = rust_wing_from_adapters(
+        RustWingConfig::default().with_default_connection_policy(ConnectionPolicy::MultiSession),
+        presence,
+        FailedNodePublisher,
+    )
+    .await
+    .unwrap();
+    let mut accepted = wing.accept_user("alice").await.unwrap();
+    let stats = ExternalMessageConsumerStats::default();
+    let message = ExternalMessage::text(ExternalMessageTarget::user("alice"), "hello");
+    let report =
+        process_external_message_payload(&wing, &stats, serde_json::to_vec(&message).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(report.local_sessions, 1);
+    assert_eq!(report.remote_failures, 1);
+    assert_eq!(accepted.outbound.recv().await.unwrap().payload, b"hello");
+    assert_eq!(stats.snapshot().delivered, 0);
+    assert_eq!(stats.snapshot().deliver_failed, 1);
+    wing.shutdown().await.unwrap();
+}
+
+struct FailedNodePublisher;
+
+#[async_trait::async_trait]
+impl rust_wing_adapter::NodePublisherAdapter for FailedNodePublisher {
+    async fn publish(
+        &self,
+        _node_id: &rust_wing_core::NodeId,
+        _envelope: rust_wing_core::ClusterEnvelope,
+    ) -> rust_wing_core::Result<()> {
+        Err(rust_wing_core::RustWingError::Cluster(
+            "test publish failed".into(),
+        ))
+    }
+}

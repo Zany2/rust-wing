@@ -15,12 +15,36 @@ pub trait PresenceStore: Send + Sync {
     async fn register(&self, route: Route, ttl: Duration) -> Result<()>;
 
     // Atomically claim a route according to the connection policy 按连接策略原子仲裁并注册路由
+    // Writes that outlive cancellation must precede subsequent exact-session removal 取消后继续执行的写入必须先于后续精确会话删除完成
     async fn claim(
         &self,
         route: Route,
         policy: ConnectionPolicy,
         ttl: Duration,
     ) -> Result<RouteClaim>;
+
+    // Claim only while the runtime owns the node lease; custom stores should override the compatibility fallback 仅在运行实例持有节点租约时仲裁；自定义存储应覆盖兼容回退实现
+    async fn claim_for_instance(
+        &self,
+        route: Route,
+        policy: ConnectionPolicy,
+        ttl: Duration,
+        _instance_id: &str,
+    ) -> Result<RouteClaim> {
+        self.claim(route, policy, ttl).await
+    }
+
+    // Refresh only the original runtime's route; custom stores should override the compatibility fallback 仅续期原运行实例的路由；自定义存储应覆盖兼容回退实现
+    async fn touch_for_instance(
+        &self,
+        connection_type: &ConnectionType,
+        user_id: &UserId,
+        session_id: &SessionId,
+        ttl: Duration,
+        _instance_id: &str,
+    ) -> Result<RouteRefresh> {
+        self.touch(connection_type, user_id, session_id, ttl).await
+    }
 
     // Remove one exact route 删除一条精确路由
     async fn remove(
@@ -31,6 +55,7 @@ pub trait PresenceStore: Send + Sync {
     ) -> Result<()>;
 
     // Refresh one exact route 刷新一条精确路由
+    // Never recreate removed routes, including after cancellation 绝不重建已删除路由，包括取消之后
     async fn touch(
         &self,
         connection_type: &ConnectionType,
@@ -58,7 +83,25 @@ pub trait PresenceStore: Send + Sync {
     // List nodes that currently own live routes 列出当前拥有活跃路由的节点
     async fn list_nodes(&self) -> Result<Vec<NodeId>>;
 
+    // Return distinct route-owning nodes for broadcast; backends can avoid loading full routes 返回广播使用的去重路由节点；后端可避免加载完整路由列表
+    async fn broadcast_nodes(
+        &self,
+        connection_type: Option<&ConnectionType>,
+    ) -> Result<Vec<NodeId>> {
+        let routes = match connection_type {
+            Some(connection_type) => self.list_routes(connection_type).await?,
+            None => self.list_all_routes().await?,
+        };
+        Ok(routes
+            .into_iter()
+            .map(|route| route.node_id)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
     // Register or refresh the current node lease 注册或刷新当前节点租约
+    // Writes that outlive cancellation must precede owner-matched unregistration 取消后继续执行的写入必须先于归属匹配的注销完成
     async fn register_node(
         &self,
         node_id: &NodeId,

@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
+
+use tokio::task::JoinSet;
 
 use crate::cluster::{ClusterEnvelope, ClusterTarget, Route};
 use crate::error::{Result, RustWingError};
@@ -7,10 +9,26 @@ use crate::lifecycle::DisconnectCause;
 use crate::protocol::{FrameKind, OutboundFrame};
 use crate::session::Session;
 
+use super::presence::presence_operation;
 use super::registry::ClientRouteKey;
 use super::{DeliveryReport, RustWing};
 
+// Bound each backend publish so one stalled node cannot block the rest 限制单次后端发布，避免一个节点挂起阻塞其余节点
+const CLUSTER_PUBLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// Bound fanout tasks per operation while letting healthy nodes progress 每次操作限制扇出任务数，同时允许健康节点继续推进
+const CLUSTER_PUBLISH_CONCURRENCY: usize = 16;
+// Bound cleanup work separately from successful local enqueues 单独限制清理工作，不阻塞成功的本地入队
+const LOCAL_CLEANUP_CONCURRENCY: usize = 16;
+
 impl RustWing {
+    // Reject oversized payloads before cloning, routing, or changing any session 在复制、路由或变更会话前拒绝超大负载
+    fn validate_frame(&self, frame: &OutboundFrame) -> Result<()> {
+        let limit = self.config().limits.effective_message_bytes();
+        if frame.payload.len() > limit {
+            return Err(RustWingError::MessageTooLarge { limit });
+        }
+        frame.validate()
+    }
     // Send one frame to a default-system user locally or through the cluster 本地或经由集群向默认连接体系用户发送一帧
     pub async fn send_to_user(
         &self,
@@ -60,6 +78,7 @@ impl RustWing {
         let connection_type = connection_type.into();
         let user_id = user_id.into();
         let client_id = client_id.map(Into::into);
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             return self
                 .disconnect_client_in(connection_type, user_id, client_id, frame.payload)
@@ -86,13 +105,15 @@ impl RustWing {
             });
         }
 
-        let routes = cluster
-            .presence
-            .locate(&connection_type, &user_id)
-            .await?
-            .into_iter()
-            .filter(|route| route.client_id == client_id)
-            .collect::<Vec<_>>();
+        let routes = presence_operation(
+            "presence user lookup",
+            cluster.presence.locate(&connection_type, &user_id),
+        )
+        .await
+        .map_err(|error| error.with_local_delivery(sent))?
+        .into_iter()
+        .filter(|route| route.client_id == client_id)
+        .collect::<Vec<_>>();
         let (remote_nodes, remote_failures) = self
             .publish_grouped_remote_routes(
                 routes,
@@ -118,6 +139,7 @@ impl RustWing {
         session_id: &SessionId,
         frame: OutboundFrame,
     ) -> Result<DeliveryReport> {
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             return self.disconnect_session(session_id, frame.payload).await;
         }
@@ -137,7 +159,12 @@ impl RustWing {
             return Ok(DeliveryReport::default());
         }
 
-        let Some(route) = cluster.presence.locate_session(session_id).await? else {
+        let Some(route) = presence_operation(
+            "presence session lookup",
+            cluster.presence.locate_session(session_id),
+        )
+        .await?
+        else {
             return Ok(DeliveryReport::default());
         };
         if route.node_id == self.inner.config.node_id {
@@ -164,6 +191,7 @@ impl RustWing {
         user_id: &UserId,
         frame: OutboundFrame,
     ) -> Result<usize> {
+        self.validate_frame(&frame)?;
         let sessions = self.sessions_for_user(connection_type, user_id);
         let mut sent = 0;
         for session in sessions {
@@ -202,6 +230,7 @@ impl RustWing {
 
     // Queue one frame and update runtime counters 入队一帧并更新运行计数
     pub(super) fn enqueue(&self, session: &Session, frame: OutboundFrame) -> Result<()> {
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             let cause = DisconnectCause::ServerRequested {
                 reason: String::from_utf8_lossy(&frame.payload).into_owned(),
@@ -211,17 +240,16 @@ impl RustWing {
         }
 
         if let Err(error) = session.enqueue(frame) {
-            self.inner.stats.record_outbound_frame_failed();
             let cause = enqueue_failure_cause(&error);
             self.remove_local_session_with_cause(session, cause);
             return Err(error);
         }
-        self.inner.stats.record_outbound_frame_enqueued();
         Ok(())
     }
 
     // Queue one frame and await complete cleanup when the session can no longer write 入队一帧并在会话无法继续写入时等待完整清理
     async fn enqueue_async(&self, session: &Session, frame: OutboundFrame) -> Result<()> {
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             let cause = close_frame_cause(&frame, None);
             self.unregister_with_cause(session, cause).await?;
@@ -229,12 +257,10 @@ impl RustWing {
         }
 
         if let Err(error) = session.enqueue(frame) {
-            self.inner.stats.record_outbound_frame_failed();
             let cause = enqueue_failure_cause(&error);
             self.unregister_with_cause(session, cause).await?;
             return Err(error);
         }
-        self.inner.stats.record_outbound_frame_enqueued();
         Ok(())
     }
 
@@ -245,9 +271,35 @@ impl RustWing {
         frame: OutboundFrame,
     ) -> usize {
         let mut sent = 0;
+        let mut failed = Vec::new();
+        // Finish all local enqueues before waiting for any backend cleanup 等待任何后端清理前先完成全部本地入队
         for session in sessions {
-            if self.enqueue_async(&session, frame.clone()).await.is_ok() {
-                sent += 1;
+            match session.enqueue(frame.clone()) {
+                Ok(()) => {
+                    sent += 1;
+                }
+                Err(error) => {
+                    if self.remove_local_session_and_queue_cleanup(
+                        &session,
+                        enqueue_failure_cause(&error),
+                    ) {
+                        failed.push(session);
+                    }
+                }
+            }
+        }
+        let mut failed = failed.into_iter();
+        let mut cleanup = JoinSet::new();
+        loop {
+            while cleanup.len() < LOCAL_CLEANUP_CONCURRENCY {
+                let Some(session) = failed.next() else {
+                    break;
+                };
+                let wing = self.clone();
+                cleanup.spawn(async move { wing.remove_queued_session_presence(&session).await });
+            }
+            if cleanup.join_next().await.is_none() {
+                break;
             }
         }
         sent
@@ -261,6 +313,7 @@ impl RustWing {
     ) -> Result<DeliveryReport> {
         let connection_type = connection_type.into();
         let user_id = user_id.into();
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             return self
                 .disconnect_user_in(connection_type, user_id, frame.payload)
@@ -286,7 +339,12 @@ impl RustWing {
             });
         }
 
-        let routes = cluster.presence.locate(&connection_type, &user_id).await?;
+        let routes = presence_operation(
+            "presence user lookup",
+            cluster.presence.locate(&connection_type, &user_id),
+        )
+        .await
+        .map_err(|error| error.with_local_delivery(sent))?;
         let (remote_nodes, remote_failures) = self
             .publish_grouped_remote_routes(
                 routes,
@@ -306,6 +364,7 @@ impl RustWing {
         let disconnect_cause = envelope.disconnect_cause.clone();
         let target = envelope.target.clone();
         let frame = envelope.into_frame();
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             let cause = close_frame_cause(&frame, disconnect_cause);
             let sessions = self.sessions_for_cluster_target(&target)?;
@@ -323,6 +382,7 @@ impl RustWing {
         let disconnect_cause = envelope.disconnect_cause.clone();
         let target = envelope.target.clone();
         let frame = envelope.into_frame();
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             let cause = close_frame_cause(&frame, disconnect_cause);
             let sessions = self.sessions_for_cluster_target(&target)?;
@@ -424,6 +484,7 @@ pub(super) fn enqueue_failure_cause(error: &RustWingError) -> DisconnectCause {
 impl RustWing {
     // Broadcast a frame to every local session 广播一帧到所有本地会话
     pub fn broadcast_local(&self, frame: OutboundFrame) -> Result<usize> {
+        self.validate_frame(&frame)?;
         let sessions = self.all_sessions();
         let mut sent = 0;
         for session in sessions {
@@ -445,6 +506,7 @@ impl RustWing {
         connection_type: impl Into<ConnectionType>,
         frame: OutboundFrame,
     ) -> Result<DeliveryReport> {
+        self.validate_frame(&frame)?;
         let connection_type = connection_type.into();
         if frame.kind == FrameKind::Close {
             return self.disconnect_all_in(connection_type, frame.payload).await;
@@ -456,10 +518,13 @@ impl RustWing {
         let sent = self
             .enqueue_local_sessions_async(sessions, frame.clone())
             .await;
-        let routes = self.broadcast_routes(Some(&connection_type)).await?;
+        let nodes = self
+            .broadcast_nodes(Some(&connection_type))
+            .await
+            .map_err(|error| error.with_local_delivery(sent))?;
         let (remote_nodes, remote_failures) = self
-            .publish_grouped_remote_routes(
-                routes,
+            .publish_remote_nodes(
+                nodes,
                 ClusterEnvelope::new_for_broadcast(connection_type, frame.clone()),
                 false,
             )
@@ -473,16 +538,20 @@ impl RustWing {
 
     // Broadcast a frame to every local and remote session 广播一帧到全部本地与远程会话
     pub async fn broadcast_all(&self, frame: OutboundFrame) -> Result<DeliveryReport> {
+        self.validate_frame(&frame)?;
         if frame.kind == FrameKind::Close {
             return self.disconnect_all(frame.payload).await;
         }
         let sent = self
             .enqueue_local_sessions_async(self.all_sessions(), frame.clone())
             .await;
-        let routes = self.broadcast_routes(None).await?;
+        let nodes = self
+            .broadcast_nodes(None)
+            .await
+            .map_err(|error| error.with_local_delivery(sent))?;
         let (remote_nodes, remote_failures) = self
-            .publish_grouped_remote_routes(
-                routes,
+            .publish_remote_nodes(
+                nodes,
                 ClusterEnvelope::new_for_broadcast_all(frame.clone()),
                 false,
             )
@@ -500,6 +569,7 @@ impl RustWing {
         connection_type: &ConnectionType,
         frame: OutboundFrame,
     ) -> Result<usize> {
+        self.validate_frame(&frame)?;
         let sessions = self
             .inner
             .registry
@@ -513,11 +583,11 @@ impl RustWing {
         Ok(sent)
     }
 
-    // Load distributed broadcast routes 加载分布式广播路由
-    async fn broadcast_routes(
+    // Load distinct broadcast destination nodes 加载去重后的广播目标节点
+    async fn broadcast_nodes(
         &self,
         connection_type: Option<&ConnectionType>,
-    ) -> Result<Vec<Route>> {
+    ) -> Result<Vec<crate::identity::NodeId>> {
         let Some(cluster) = &self.inner.cluster else {
             return Ok(Vec::new());
         };
@@ -525,10 +595,11 @@ impl RustWing {
             return Ok(Vec::new());
         }
 
-        match connection_type {
-            Some(connection_type) => cluster.presence.list_routes(connection_type).await,
-            None => cluster.presence.list_all_routes().await,
-        }
+        presence_operation(
+            "presence broadcast lookup",
+            cluster.presence.broadcast_nodes(connection_type),
+        )
+        .await
     }
 
     // Publish one cluster envelope and update runtime counters 发布一个集群信封并更新运行计数
@@ -540,14 +611,24 @@ impl RustWing {
         let Some(cluster) = &self.inner.cluster else {
             return Ok(());
         };
-        let result = cluster.publisher.publish(node_id, envelope).await;
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            CLUSTER_PUBLISH_TIMEOUT,
+            cluster.publisher.publish(node_id, envelope),
+        )
+        .await
+        .unwrap_or(Err(RustWingError::Timeout("cluster publish")));
         match result {
             Ok(()) => {
                 self.inner.stats.record_cluster_publish_success();
+                tracing::debug!(event = "cluster_publish_completed", node_id = %self.config().node_id, target_node_id = %node_id,
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, "cluster publish completed");
                 Ok(())
             }
             Err(error) => {
                 self.inner.stats.record_cluster_publish_failed();
+                tracing::warn!(event = "cluster_publish_failed", node_id = %self.config().node_id, target_node_id = %node_id,
+                    error_kind = error.kind(), elapsed_ms = started.elapsed().as_secs_f64() * 1000.0, "cluster publish failed");
                 Err(error)
             }
         }
@@ -560,36 +641,246 @@ impl RustWing {
         envelope: ClusterEnvelope,
         include_current_node: bool,
     ) -> Result<(usize, usize)> {
+        self.publish_remote_nodes(
+            routes.into_iter().map(|route| route.node_id),
+            envelope,
+            include_current_node,
+        )
+        .await
+    }
+
+    async fn publish_remote_nodes(
+        &self,
+        nodes: impl IntoIterator<Item = crate::identity::NodeId> + Send,
+        envelope: ClusterEnvelope,
+        include_current_node: bool,
+    ) -> Result<(usize, usize)> {
         if self.inner.cluster.is_none() || !self.inner.config.cluster.enabled {
             return Ok((0, 0));
         }
 
-        let mut grouped = HashMap::<crate::identity::NodeId, Vec<Route>>::new();
-        for route in routes {
-            if include_current_node || route.node_id != self.inner.config.node_id {
-                grouped
-                    .entry(route.node_id.clone())
-                    .or_default()
-                    .push(route);
-            }
-        }
+        let nodes = nodes
+            .into_iter()
+            .filter(|node| include_current_node || node != &self.inner.config.node_id)
+            .collect::<HashSet<_>>();
 
         let mut remote_nodes = 0;
         let mut remote_failures = 0;
-        for (node_id, _) in grouped {
-            match self
-                .publish_cluster_envelope(&node_id, envelope.clone())
-                .await
-            {
-                Ok(()) => {
-                    remote_nodes += 1;
-                }
-                Err(_) => {
+        let mut nodes = nodes.into_iter();
+        // Dropping the set aborts backend work when the caller cancels 释放任务集会在调用者取消时中止后端工作
+        let mut pending = JoinSet::new();
+        loop {
+            while pending.len() < CLUSTER_PUBLISH_CONCURRENCY {
+                let Some(node_id) = nodes.next() else {
+                    break;
+                };
+                let wing = self.clone();
+                let envelope = envelope.clone();
+                pending
+                    .spawn(async move { wing.publish_cluster_envelope(&node_id, envelope).await });
+            }
+            match pending.join_next().await {
+                Some(Ok(Ok(()))) => remote_nodes += 1,
+                Some(Ok(Err(_))) => remote_failures += 1,
+                Some(Err(_)) => {
+                    self.inner.stats.record_cluster_publish_failed();
                     remote_failures += 1;
                 }
+                None => break,
             }
         }
 
         Ok((remote_nodes, remote_failures))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::sync::{Semaphore, mpsc};
+
+    use crate::{
+        Cluster, ClusterEnvelope, MemoryPresenceStore, NodeId, NodePublisher, OutboundFrame,
+        Result, RustWingConfig,
+    };
+
+    use super::RustWing;
+
+    struct ActivePublish(Arc<AtomicUsize>);
+
+    impl Drop for ActivePublish {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    // Hold publishes until explicitly released, including cancellation observation 挂起发布直到显式释放，并观察取消
+    struct GatedPublisher {
+        started: mpsc::Sender<NodeId>,
+        release: Arc<Semaphore>,
+        active: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NodePublisher for GatedPublisher {
+        async fn publish(&self, node: &NodeId, _envelope: ClusterEnvelope) -> Result<()> {
+            self.active.fetch_add(1, Ordering::AcqRel);
+            let _active = ActivePublish(self.active.clone());
+            self.started.send(node.clone()).await.unwrap();
+            match node.as_str() {
+                "healthy" => return Ok(()),
+                "failed" => return Err(crate::RustWingError::Cluster("publish rejected".into())),
+                _ => {}
+            }
+            self.release.acquire().await.unwrap().forget();
+            Ok(())
+        }
+    }
+
+    async fn gated_wing() -> (
+        RustWing,
+        mpsc::Receiver<NodeId>,
+        Arc<Semaphore>,
+        Arc<AtomicUsize>,
+    ) {
+        let (started, receiver) = mpsc::channel(64);
+        let release = Arc::new(Semaphore::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let wing = RustWing::with_cluster_checked(
+            RustWingConfig::default()
+                .with_cluster_enabled(true)
+                .with_maintenance_enabled(false),
+            Some(Cluster::new(
+                MemoryPresenceStore::new(),
+                GatedPublisher {
+                    started,
+                    release: release.clone(),
+                    active: active.clone(),
+                },
+            )),
+        )
+        .await
+        .unwrap();
+        (wing, receiver, release, active)
+    }
+
+    // Stalled nodes must not serialize a fanout or create unlimited tasks 停滞节点不得串行阻塞扇出或产生无限任务
+    #[tokio::test]
+    async fn remote_fanout_runs_concurrently_with_a_bound() {
+        let (wing, mut started, release, active) = gated_wing().await;
+        let sending = wing.clone();
+        let task = tokio::spawn(async move {
+            sending
+                .publish_remote_nodes(
+                    (0..40).map(|index| NodeId::from(format!("remote-{index}"))),
+                    ClusterEnvelope::new_for_broadcast_all(OutboundFrame::text("hello")),
+                    false,
+                )
+                .await
+        });
+        for _ in 0..16 {
+            tokio::time::timeout(Duration::from_secs(1), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(active.load(Ordering::Acquire), 16);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), started.recv())
+                .await
+                .is_err()
+        );
+        release.add_permits(40);
+        let report = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report, (40, 0));
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        wing.shutdown().await.unwrap();
+    }
+
+    // Cancelling a delivery must cancel its in-flight backend operations 取消投递必须取消进行中的后端操作
+    #[tokio::test]
+    async fn cancelled_remote_fanout_drops_in_flight_publishes() {
+        let (wing, mut started, _release, active) = gated_wing().await;
+        let sending = wing.clone();
+        let task = tokio::spawn(async move {
+            sending
+                .publish_remote_nodes(
+                    (0..40).map(|index| NodeId::from(format!("remote-{index}"))),
+                    ClusterEnvelope::new_for_broadcast_all(OutboundFrame::text("hello")),
+                    false,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while active.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        wing.shutdown().await.unwrap();
+    }
+
+    // Healthy delivery completes before a slow peer, with exact partial-failure counts 健康节点先于慢节点完成投递，并精确统计部分失败
+    #[tokio::test]
+    async fn remote_fanout_isolates_slow_and_failed_nodes() {
+        let (wing, mut started, release, _active) = gated_wing().await;
+        let sending = wing.clone();
+        let current_node = wing.config().node_id.clone();
+        let task = tokio::spawn(async move {
+            sending
+                .publish_remote_nodes(
+                    vec![
+                        "slow".into(),
+                        "healthy".into(),
+                        "failed".into(),
+                        "healthy".into(),
+                        current_node,
+                    ],
+                    ClusterEnvelope::new_for_broadcast_all(OutboundFrame::text("hello")),
+                    false,
+                )
+                .await
+        });
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(1), started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while wing
+                .stats_snapshot()
+                .unwrap()
+                .cluster_publishes_success_total
+                != 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        release.add_permits(1);
+        assert_eq!(task.await.unwrap().unwrap(), (2, 1));
+        assert!(started.try_recv().is_err());
+        let stats = wing.stats_snapshot().unwrap();
+        assert_eq!(stats.cluster_publishes_success_total, 2);
+        assert_eq!(stats.cluster_publishes_failed_total, 1);
+        wing.shutdown().await.unwrap();
     }
 }

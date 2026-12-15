@@ -1,9 +1,16 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_wing_core::Identity;
+
+mod policy;
+pub use policy::AxumAuthPolicy;
+
+// Share a finite default across upgrade authentication and management guards 升级认证与管理保护器共用有限默认期限
+pub(crate) const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Context passed to application authenticators 传递给应用认证器的上下文
 #[derive(Debug, Clone)]
@@ -59,7 +66,12 @@ impl AxumAuthError {
 impl IntoResponse for AxumAuthError {
     // Convert the authentication error into an HTTP response 将认证错误转换为 HTTP 响应
     fn into_response(self) -> Response {
-        (self.status, self.message).into_response()
+        let message = if self.status.is_server_error() {
+            "authentication unavailable".into()
+        } else {
+            self.message
+        };
+        (self.status, message).into_response()
     }
 }
 
@@ -93,12 +105,22 @@ impl AxumSendApiGuard for AllowAllSendApiGuard {
 }
 
 // API-key guard for send and management APIs 发送与管理接口使用的 API Key 保护器
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiKeySendApiGuard {
     // Header used to carry the API key 承载 API Key 的请求头
     header_name: HeaderName,
     // Expected API key value 期望的 API Key 值
     api_key: Arc<str>,
+}
+
+impl std::fmt::Debug for ApiKeySendApiGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ApiKeySendApiGuard")
+            .field("header_name", &self.header_name)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ApiKeySendApiGuard {
@@ -120,9 +142,19 @@ impl ApiKeySendApiGuard {
 impl AxumSendApiGuard for ApiKeySendApiGuard {
     // Require the configured header value to match the expected API key 要求配置的请求头值匹配期望 API Key
     async fn authorize(&self, headers: &HeaderMap) -> std::result::Result<(), AxumAuthError> {
-        let Some(value) = headers.get(&self.header_name) else {
+        if self.api_key.is_empty() {
+            return Err(AxumAuthError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "api key is not configured".into(),
+            });
+        }
+        let mut values = headers.get_all(&self.header_name).iter();
+        let Some(value) = values.next() else {
             return Err(AxumAuthError::unauthorized("missing api key"));
         };
+        if values.next().is_some() {
+            return Err(AxumAuthError::bad_request("multiple api key headers"));
+        }
         if value.as_bytes() == self.api_key.as_bytes() {
             return Ok(());
         }

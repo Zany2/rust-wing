@@ -15,4 +15,5 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 tower = { workspace = true }

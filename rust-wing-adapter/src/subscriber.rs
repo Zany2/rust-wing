@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use rust_wing_core::{NodeId, Result, RustWing};
 use serde::Serialize;
+#[cfg(any(
+    feature = "redis",
+    feature = "nats",
+    all(feature = "kafka", not(windows)),
+    test
+))]
+use tokio::sync::watch;
 
 // Managed node subscriber lifecycle state 托管节点订阅器的生命周期状态
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -25,6 +32,106 @@ impl NodeSubscriberStatus {
     // Check whether the subscriber can consume node messages 检查订阅器是否可以消费节点消息
     pub fn is_ready(&self) -> bool {
         matches!(self, Self::Running)
+    }
+}
+
+// Keep core admission and subscriber lifecycle in sync 同步核心接入与订阅器生命周期
+#[cfg(any(
+    feature = "redis",
+    feature = "nats",
+    all(feature = "kafka", not(windows)),
+    test
+))]
+pub(crate) struct NodeSubscriberState {
+    // Retain the terminal status for handle readers 为句柄读取方保留最终状态
+    sender: watch::Sender<NodeSubscriberStatus>,
+    // Share the admission gate with every manager clone 与所有管理器句柄共享接入限制
+    wing: RustWing,
+}
+
+#[cfg(any(
+    feature = "redis",
+    feature = "nats",
+    all(feature = "kafka", not(windows)),
+    test
+))]
+impl NodeSubscriberState {
+    fn state_name(status: &NodeSubscriberStatus) -> &'static str {
+        match status {
+            NodeSubscriberStatus::Starting => "starting",
+            NodeSubscriberStatus::Running => "running",
+            NodeSubscriberStatus::Reconnecting => "reconnecting",
+            NodeSubscriberStatus::Failed(_) => "failed",
+            NodeSubscriberStatus::Stopped => "stopped",
+        }
+    }
+
+    pub(crate) fn channel(
+        wing: &RustWing,
+        status: NodeSubscriberStatus,
+    ) -> (Self, watch::Receiver<NodeSubscriberStatus>) {
+        wing.set_node_subscriber_ready(status.is_ready());
+        tracing::debug!(event = "node_subscriber_started", node_id = %wing.config().node_id,
+            state = Self::state_name(&status), "node subscriber started");
+        let (sender, receiver) = watch::channel(status);
+        (
+            Self {
+                sender,
+                wing: wing.clone(),
+            },
+            receiver,
+        )
+    }
+
+    pub(crate) fn send(&self, status: NodeSubscriberStatus) {
+        let state = Self::state_name(&status);
+        let mut previous = None;
+        // Late native callbacks cannot revive a terminal subscriber 原生回调迟到时不能复活已终止的订阅器
+        self.sender.send_if_modified(|current| {
+            if matches!(
+                current,
+                NodeSubscriberStatus::Stopped | NodeSubscriberStatus::Failed(_)
+            ) {
+                return false;
+            }
+            if *current != status {
+                previous = Some(Self::state_name(current));
+            }
+            self.wing.set_node_subscriber_ready(status.is_ready());
+            *current = status;
+            true
+        });
+        // Emit after releasing the watch lock; identical Kafka callbacks remain quiet 释放 watch 锁后再发事件，相同 Kafka 回调不重复记录
+        if let Some(previous) = previous {
+            tracing::info!(event = "node_subscriber_state_changed", node_id = %self.wing.config().node_id,
+                previous, state, "node subscriber state changed");
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "redis",
+    feature = "nats",
+    all(feature = "kafka", not(windows)),
+    test
+))]
+impl Drop for NodeSubscriberState {
+    fn drop(&mut self) {
+        // Task cancellation and panic must also stop admissions 任务取消和 panic 也必须停止接入
+        self.wing.set_node_subscriber_ready(false);
+        let unfinished = matches!(
+            *self.sender.borrow(),
+            NodeSubscriberStatus::Starting
+                | NodeSubscriberStatus::Running
+                | NodeSubscriberStatus::Reconnecting
+        );
+        if unfinished {
+            self.sender.send_replace(NodeSubscriberStatus::Failed(
+                "node subscriber task ended".into(),
+            ));
+            tracing::warn!(event = "node_subscriber_ended_unexpectedly", node_id = %self.wing.config().node_id,
+                "node subscriber ended unexpectedly");
+        }
     }
 }
 
@@ -161,7 +268,56 @@ pub trait NodeSubscriberAdapter: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::NodeSubscriberStats;
+    use super::{NodeSubscriberState, NodeSubscriberStats, NodeSubscriberStatus};
+
+    // Delayed native connection events must preserve terminal states 迟到的原生连接事件必须保留终态
+    #[tokio::test]
+    async fn subscriber_terminal_state_rejects_late_recovery() {
+        for terminal in [
+            NodeSubscriberStatus::Stopped,
+            NodeSubscriberStatus::Failed("failed".into()),
+        ] {
+            let wing = rust_wing_core::RustWing::new(rust_wing_core::RustWingConfig::default());
+            let (state, status) =
+                NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Running);
+            state.send(terminal.clone());
+            state.send(NodeSubscriberStatus::Running);
+            assert_eq!(*status.borrow(), terminal);
+            assert!(!wing.is_ready());
+            wing.shutdown().await.unwrap();
+        }
+    }
+
+    // Lifecycle changes gate cloned managers and unexpected task exit closes admission 生命周期变化限制克隆管理器接入，任务异常退出也会关闭接入
+    #[tokio::test]
+    async fn subscriber_lifecycle_controls_admission() {
+        let wing = rust_wing_core::RustWing::new(rust_wing_core::RustWingConfig::default());
+        let clone = wing.clone();
+        let (state, status) = NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Starting);
+        assert!(clone.accept_user("alice").await.is_err());
+        state.send(NodeSubscriberStatus::Running);
+        clone.accept_user("alice").await.unwrap();
+        state.send(NodeSubscriberStatus::Reconnecting);
+        assert!(clone.accept_user("bob").await.is_err());
+        state.send(NodeSubscriberStatus::Running);
+        assert!(clone.is_ready());
+        drop(state);
+        assert!(!clone.is_ready());
+        assert!(matches!(*status.borrow(), NodeSubscriberStatus::Failed(_)));
+        wing.shutdown().await.unwrap();
+    }
+
+    // Explicit stop remains observable after the task state is dropped 任务状态释放后仍可观察主动停止状态
+    #[tokio::test]
+    async fn subscriber_drop_preserves_explicit_stop() {
+        let wing = rust_wing_core::RustWing::new(rust_wing_core::RustWingConfig::default());
+        let (state, status) = NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Running);
+        state.send(NodeSubscriberStatus::Stopped);
+        drop(state);
+        assert_eq!(*status.borrow(), NodeSubscriberStatus::Stopped);
+        assert!(!wing.is_ready());
+        wing.shutdown().await.unwrap();
+    }
 
     // Subscriber counters keep each error class independent 订阅器计数器会独立记录各类错误
     #[test]

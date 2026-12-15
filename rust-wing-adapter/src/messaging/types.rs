@@ -94,8 +94,10 @@ pub struct ExternalMessageConsumerStats {
 pub struct ExternalMessageConsumerStatsSnapshot {
     pub received: u64,
     pub decoded: u64,
+    // Requests with an accepted target and no reported remote publish failure 有目标接受且没有已报告远端发布失败的请求数
     pub delivered: u64,
     pub decode_failed: u64,
+    // Includes empty delivery reports and partial remote failures 包含零投递结果与远端部分失败
     pub deliver_failed: u64,
 }
 

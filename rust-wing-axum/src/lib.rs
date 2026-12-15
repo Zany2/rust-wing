@@ -3,8 +3,8 @@ mod send_api;
 mod websocket;
 
 pub use auth::{
-    AllowAllSendApiGuard, ApiKeySendApiGuard, AxumAuthContext, AxumAuthError, AxumAuthenticator,
-    AxumSendApiGuard,
+    AllowAllSendApiGuard, ApiKeySendApiGuard, AxumAuthContext, AxumAuthError, AxumAuthPolicy,
+    AxumAuthenticator, AxumSendApiGuard,
 };
 pub use send_api::{
     AxumSendApiState, BroadcastRequest, SendApiResponse, SendToClientRequest, SendToSessionRequest,
@@ -12,7 +12,7 @@ pub use send_api::{
 };
 pub use websocket::{
     AxumMessageContext, AxumMessageHandler, NoopAxumMessageHandler, upgrade, upgrade_with_auth,
-    upgrade_with_auth_default_handler, upgrade_with_handler,
+    upgrade_with_auth_default_handler, upgrade_with_auth_policy, upgrade_with_handler,
 };
 
 #[cfg(test)]

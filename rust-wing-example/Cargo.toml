@@ -12,8 +12,11 @@ rust-wing-axum = { path = "../rust-wing-axum" }
 rust-wing-core = { path = "../rust-wing-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 
 [features]
 default = []
 redis = ["dep:rust-wing-adapter"]
+
+[dev-dependencies]
+tower = { workspace = true }

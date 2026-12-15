@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{Result, RustWingError};
 
 // Default wire protocol version 默认线上协议版本
 pub const DEFAULT_PROTOCOL_VERSION: u16 = 1;
@@ -158,6 +158,28 @@ impl WsMessage {
 }
 
 impl OutboundFrame {
+    // Validate wire constraints before routing or queueing 在路由或入队前校验线上协议约束
+    pub fn validate(&self) -> Result<()> {
+        match self.kind {
+            FrameKind::Text | FrameKind::Close => {
+                std::str::from_utf8(&self.payload).map_err(|_| {
+                    RustWingError::InvalidFrame("text and close payloads must be UTF-8")
+                })?;
+                if self.kind == FrameKind::Close && self.payload.len() > 123 {
+                    return Err(RustWingError::InvalidFrame(
+                        "close reason exceeds 123 bytes",
+                    ));
+                }
+            }
+            FrameKind::Ping | FrameKind::Pong if self.payload.len() > 125 => {
+                return Err(RustWingError::InvalidFrame(
+                    "control payload exceeds 125 bytes",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     // Build a text frame 构建文本帧
     pub fn text(payload: impl Into<Vec<u8>>) -> Self {
         Self {

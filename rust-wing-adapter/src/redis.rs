@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +16,14 @@ use rust_wing_core::{
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
+use crate::subscriber::NodeSubscriberState;
 use crate::{
     ManagedNodeSubscriber, NodePublisherAdapter, NodeSubscriberAdapter, NodeSubscriberStats,
     NodeSubscriberStatsSnapshot, NodeSubscriberStatus, PresenceStoreAdapter, cluster_from_adapters,
 };
 
+// Cap each batched route or lease read; SSCAN COUNT remains a server-side hint 限制每次批量路由或租约读取；SSCAN COUNT 仍是服务端提示值
+const REDIS_ROUTE_BATCH_SIZE: usize = 256;
 // Initial Redis subscriber reconnect delay in milliseconds Redis 订阅重连初始退避毫秒数
 const REDIS_SUBSCRIBER_RECONNECT_BASE_MS: u64 = 100;
 // Maximum Redis subscriber reconnect delay in milliseconds Redis 订阅重连最大退避毫秒数
@@ -30,6 +34,13 @@ const REDIS_COMPARE_AND_EXPIRE_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == 
 const REDIS_COMPARE_AND_DELETE_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
 // Atomically remove conflicting routes and establish the new route owner 原子移除冲突路由并建立新路由所有者
 const REDIS_CLAIM_ROUTE_SCRIPT: &str = r#"
+local owner = redis.call('GET', ARGV[9] .. ARGV[8])
+if ARGV[10] ~= '' and owner ~= ARGV[10] then
+    return redis.error_reply('node lease is not owned by this instance')
+end
+local new_route = cjson.decode(ARGV[2])
+new_route['instance_id'] = owner or ''
+local new_payload = cjson.encode(new_route)
 local displaced = {}
 local fields = redis.call('HGETALL', KEYS[1])
 for index = 1, #fields, 2 do
@@ -37,7 +48,7 @@ for index = 1, #fields, 2 do
     local payload = fields[index + 1]
     local route = cjson.decode(payload)
     local old_session_key = ARGV[7] .. field
-    local live = redis.call('GET', old_session_key) == payload and redis.call('EXISTS', ARGV[9] .. route['node_id']) == 1
+    local live = redis.call('GET', old_session_key) == payload and route['instance_id'] ~= nil and route['instance_id'] ~= '' and redis.call('GET', ARGV[9] .. route['node_id']) == route['instance_id']
     local replace = false
     if field ~= ARGV[1] then
         if ARGV[4] == 'unique_user' then
@@ -60,9 +71,9 @@ for index = 1, #fields, 2 do
         redis.call('SREM', KEYS[3], field)
     end
 end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('HSET', KEYS[1], ARGV[1], new_payload)
 redis.call('EXPIRE', KEYS[1], ARGV[3])
-redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+redis.call('SET', KEYS[2], new_payload, 'EX', ARGV[3])
 redis.call('SADD', KEYS[3], ARGV[1])
 redis.call('SADD', KEYS[4], ARGV[8])
 return displaced
@@ -73,7 +84,10 @@ local payload = redis.call('HGET', KEYS[1], ARGV[1])
 local session_payload = redis.call('GET', KEYS[2])
 if payload and session_payload == payload then
     local route = cjson.decode(payload)
-    if redis.call('EXISTS', ARGV[3] .. route['node_id']) == 1 then
+    if ARGV[4] ~= '' and route['instance_id'] ~= ARGV[4] then
+        return 0
+    end
+    if route['instance_id'] ~= nil and route['instance_id'] ~= '' and redis.call('GET', ARGV[3] .. route['node_id']) == route['instance_id'] then
         redis.call('EXPIRE', KEYS[1], ARGV[2])
         redis.call('EXPIRE', KEYS[2], ARGV[2])
         return 1
@@ -87,6 +101,15 @@ if redis.call('HLEN', KEYS[1]) == 0 then
 end
 return 0
 "#;
+
+// Route ownership is private storage metadata 路由归属为存储内部元数据
+#[derive(serde::Deserialize)]
+struct StoredRedisRoute {
+    #[serde(flatten)]
+    route: Route,
+    #[serde(default)]
+    instance_id: String,
+}
 
 // Redis deployment mode shared by presence and message adapters Redis 在线路由与消息适配器共用的部署模式
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,44 +630,113 @@ impl RedisPresenceAdapter {
         redis_presence_sessions_key(&self.config.key_prefix)
     }
 
-    // Collect live session routes through the session index 通过会话索引收集活跃路由
+    // Read bounded pages without materializing the entire session-id index 分页读取，避免一次加载全部会话标识索引
+    async fn scan_session_routes(
+        &self,
+        mut visit: impl FnMut(StoredRedisRoute) + Send,
+    ) -> Result<()> {
+        let mut connection = self.connection.clone();
+        let sessions_key = self.key_for_sessions();
+        let mut cursor = 0_u64;
+        loop {
+            let (next, session_ids): (u64, Vec<String>) = redis::cmd("SSCAN")
+                .arg(&sessions_key)
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(REDIS_ROUTE_BATCH_SIZE)
+                .query_async(&mut connection)
+                .await
+                .map_err(|error| redis_error("scan redis presence session index", error))?;
+            for ids in session_ids.chunks(REDIS_ROUTE_BATCH_SIZE) {
+                let keys = ids
+                    .iter()
+                    .map(|id| self.key_for_session(&SessionId::from(id.as_str())))
+                    .collect::<Vec<_>>();
+                let payloads: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
+                    .arg(keys)
+                    .query_async(&mut connection)
+                    .await
+                    .map_err(|error| redis_error("load redis presence route batch", error))?;
+                let mut stale_ids = Vec::new();
+                for (id, payload) in ids.iter().zip(payloads) {
+                    match payload {
+                        Some(payload) => visit(serde_json::from_slice(&payload)?),
+                        None => stale_ids.push(id.as_str()),
+                    }
+                }
+                if !stale_ids.is_empty() {
+                    connection
+                        .srem::<_, _, ()>(&sessions_key, stale_ids)
+                        .await
+                        .map_err(|error| {
+                            redis_error("clean redis presence session index", error)
+                        })?;
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(())
+    }
+
+    // Verify each candidate node once per lookup, rather than once per session 每次查询按候选节点核验租约，而不是按会话逐个核验
+    async fn load_node_owners(&self, nodes: HashSet<NodeId>) -> Result<HashMap<NodeId, String>> {
+        let nodes = nodes.into_iter().collect::<Vec<_>>();
+        let mut owners = HashMap::new();
+        let mut connection = self.connection.clone();
+        for nodes in nodes.chunks(REDIS_ROUTE_BATCH_SIZE) {
+            let keys = nodes
+                .iter()
+                .map(|node| self.key_for_node_lease(node))
+                .collect::<Vec<_>>();
+            let values: Vec<Option<String>> = redis::cmd("MGET")
+                .arg(keys)
+                .query_async(&mut connection)
+                .await
+                .map_err(|error| redis_error("load redis node lease batch", error))?;
+            for (node, owner) in nodes.iter().zip(values) {
+                if let Some(owner) = owner {
+                    owners.insert(node.clone(), owner);
+                }
+            }
+        }
+        Ok(owners)
+    }
+
+    // Full status queries retain route values, with batched lease checks 完整状态查询保留路由值并批量核验租约
     async fn collect_session_routes(
         &self,
         connection_type: Option<&ConnectionType>,
     ) -> Result<Vec<Route>> {
-        let mut connection = self.connection.clone();
-        let sessions_key = self.key_for_sessions();
-        let session_ids = connection
-            .smembers::<_, Vec<String>>(&sessions_key)
-            .await
-            .map_err(|error| redis_error("list redis presence session index", error))?;
         let mut routes = Vec::new();
-        let mut stale_session_ids = Vec::new();
-        for session_id in session_ids {
-            let key = self.key_for_session(&SessionId::from(session_id.as_str()));
-            let payload = connection
-                .get::<_, Option<Vec<u8>>>(&key)
-                .await
-                .map_err(|error| redis_error("load redis presence session route", error))?;
-            let Some(payload) = payload else {
-                stale_session_ids.push(session_id);
-                continue;
-            };
-            let route: Route = serde_json::from_slice(&payload)?;
-            if connection_type.is_some_and(|expected| &route.connection_type != expected) {
-                continue;
+        self.scan_session_routes(|stored| {
+            if !stored.instance_id.is_empty()
+                && connection_type.is_none_or(|expected| &stored.route.connection_type == expected)
+            {
+                routes.push(stored);
             }
-            if self.route_node_is_live(&mut connection, &route).await? {
-                routes.push(route);
-            }
-        }
-        if !stale_session_ids.is_empty() {
-            connection
-                .srem::<_, _, ()>(&sessions_key, stale_session_ids)
-                .await
-                .map_err(|error| redis_error("clean redis presence session index", error))?;
-        }
-        Ok(routes)
+        })
+        .await?;
+        let owners = self
+            .load_node_owners(
+                routes
+                    .iter()
+                    .map(|stored| stored.route.node_id.clone())
+                    .collect(),
+            )
+            .await?;
+        // SSCAN can repeat entries while Redis resizes its set Redis 集合扩缩容期间 SSCAN 可能返回重复条目
+        let mut seen = HashSet::new();
+        Ok(routes
+            .into_iter()
+            .filter(|stored| {
+                owners.get(&stored.route.node_id) == Some(&stored.instance_id)
+                    && seen.insert(stored.route.session_id.clone())
+            })
+            .map(|stored| stored.route)
+            .collect())
     }
 
     // Check whether the route owner still has an active node lease 检查路由所属节点是否仍有活跃租约
@@ -652,12 +744,17 @@ impl RedisPresenceAdapter {
         &self,
         connection: &mut RedisConnection,
         route: &Route,
+        instance_id: &str,
     ) -> Result<bool> {
+        if instance_id.is_empty() {
+            return Ok(false);
+        }
         let lease_key = self.key_for_node_lease(&route.node_id);
-        connection
-            .exists::<_, bool>(lease_key)
+        let owner = connection
+            .get::<_, Option<String>>(lease_key)
             .await
-            .map_err(|error| redis_error("check redis route node lease", error))
+            .map_err(|error| redis_error("check redis route node lease", error))?;
+        Ok(owner.as_deref() == Some(instance_id))
     }
 }
 
@@ -697,6 +794,8 @@ pub async fn redis_cluster_parts_from_config(
     presence: RedisPresenceConfig,
     publisher: RedisPublisherConfig,
 ) -> Result<RedisClusterParts> {
+    presence.validate()?;
+    publisher.validate()?;
     // Connect Redis-backed adapters before exposing runtime parts 暴露运行部件前先连接 Redis 适配器
     let presence = RedisPresenceAdapter::connect(presence).await?;
     let publisher_adapter = RedisNodePublisherAdapter::connect(publisher.clone()).await?;
@@ -723,22 +822,20 @@ pub async fn redis_rust_wing_from_config(
 
 // Build a Redis-backed RustWing runtime from explicit Redis parts 通过显式 Redis 部件创建 RustWing 运行时
 pub async fn redis_rust_wing_from_parts(
-    mut config: RustWingConfig,
+    config: RustWingConfig,
     presence: RedisPresenceConfig,
     publisher: RedisPublisherConfig,
 ) -> Result<RedisRustWing> {
-    // Redis runtime always enables external cluster routing because adapters provide the dependencies. Redis 运行时始终启用外部集群路由
-    config.cluster.enabled = true;
+    // Validate the enabled cluster before acquiring backend resources 获取后端资源前校验启用后的集群配置
+    let config = config.with_cluster_enabled(true).normalized();
+    config.validate()?;
     let parts = redis_cluster_parts_from_config(presence, publisher).await?;
     let wing = RustWing::with_cluster_checked(config, Some(parts.cluster)).await?;
-    let subscriber = match parts.subscriber.start_current_node(wing.clone()).await {
-        Ok(subscriber) => subscriber,
-        Err(error) => {
-            // Release the node lease if the initial Redis subscription fails Redis 首次订阅失败时释放节点租约
-            let _ = wing.shutdown().await;
-            return Err(error);
-        }
-    };
+    let subscriber = crate::runtime::start_runtime_subscriber(
+        &wing,
+        parts.subscriber.start_current_node(wing.clone()),
+    )
+    .await?;
     Ok(RedisRustWing { wing, subscriber })
 }
 
@@ -746,27 +843,9 @@ pub async fn redis_rust_wing_from_parts(
 impl PresenceStoreAdapter for RedisPresenceAdapter {
     // Register or replace one route in Redis 在 Redis 中注册或替换路由
     async fn register(&self, route: Route, ttl: Duration) -> Result<()> {
-        // Clone the manager because Redis commands need a mutable connection 克隆连接管理器以满足命令的可变访问
-        let mut connection = self.connection.clone();
-        // Store each session as one field under the user's route hash 每个会话作为用户路由 hash 的一个字段
-        let key = self.key_for_user(&route.connection_type, &route.user_id);
-        let session_key = self.key_for_session(&route.session_id);
-        let sessions_key = self.key_for_sessions();
-        let nodes_key = self.key_for_nodes();
-        let field = route.session_id.as_str().to_owned();
-        let payload = serde_json::to_vec(&route)?;
-        // Update the route and its user-level TTL together 同时更新路由和用户级过期时间
-        redis::pipe()
-            .atomic()
-            .hset(&key, field, payload.clone())
-            .expire(&key, ttl_seconds(ttl))
-            .set(&session_key, payload)
-            .expire(&session_key, ttl_seconds(ttl))
-            .sadd(&sessions_key, route.session_id.as_str())
-            .sadd(&nodes_key, route.node_id.as_str())
-            .query_async::<()>(&mut connection)
-            .await
-            .map_err(|error| redis_error("register redis presence route", error))
+        self.claim_route(route, ConnectionPolicy::MultiSession, ttl, "")
+            .await?;
+        Ok(())
     }
 
     // Atomically claim one Redis route according to policy 按策略原子仲裁一条 Redis 路由
@@ -776,47 +855,17 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
         policy: ConnectionPolicy,
         ttl: Duration,
     ) -> Result<RouteClaim> {
-        let mut connection = self.connection.clone();
-        let user_key = self.key_for_user(&route.connection_type, &route.user_id);
-        let session_key = self.key_for_session(&route.session_id);
-        let sessions_key = self.key_for_sessions();
-        let nodes_key = self.key_for_nodes();
-        let field = route.session_id.as_str().to_owned();
-        let payload = serde_json::to_vec(&route)?;
-        let (client_present, client_id) = route
-            .client_id
-            .as_ref()
-            .map(|client_id| ("1", client_id.as_str()))
-            .unwrap_or(("0", ""));
-        let policy = match policy {
-            ConnectionPolicy::UniqueUser => "unique_user",
-            ConnectionPolicy::UniqueClient => "unique_client",
-            ConnectionPolicy::MultiSession => "multi_session",
-        };
-        let displaced_payloads = redis::cmd("EVAL")
-            .arg(REDIS_CLAIM_ROUTE_SCRIPT)
-            .arg(4)
-            .arg(&user_key)
-            .arg(&session_key)
-            .arg(&sessions_key)
-            .arg(&nodes_key)
-            .arg(&field)
-            .arg(&payload)
-            .arg(ttl_seconds(ttl))
-            .arg(policy)
-            .arg(client_present)
-            .arg(client_id)
-            .arg(redis_presence_session_prefix(&self.config.key_prefix))
-            .arg(route.node_id.as_str())
-            .arg(redis_presence_node_lease_prefix(&self.config.key_prefix))
-            .query_async::<Vec<Vec<u8>>>(&mut connection)
-            .await
-            .map_err(|error| redis_error("claim redis presence route", error))?;
-        let displaced = displaced_payloads
-            .into_iter()
-            .map(|payload| serde_json::from_slice(&payload))
-            .collect::<std::result::Result<Vec<Route>, _>>()?;
-        Ok(RouteClaim { displaced })
+        self.claim_route(route, policy, ttl, "").await
+    }
+
+    async fn claim_for_instance(
+        &self,
+        route: Route,
+        policy: ConnectionPolicy,
+        ttl: Duration,
+        instance_id: &str,
+    ) -> Result<RouteClaim> {
+        self.claim_route(route, policy, ttl, instance_id).await
     }
 
     // Remove one exact route from Redis 从 Redis 删除一条精确路由
@@ -849,28 +898,20 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
         session_id: &SessionId,
         ttl: Duration,
     ) -> Result<RouteRefresh> {
-        // Clone the manager because Redis commands need a mutable connection 克隆连接管理器以满足命令的可变访问
-        let mut connection = self.connection.clone();
-        let user_key = self.key_for_user(connection_type, user_id);
-        let session_key = self.key_for_session(session_id);
-        let sessions_key = self.key_for_sessions();
-        let refreshed = redis::cmd("EVAL")
-            .arg(REDIS_REFRESH_ROUTE_SCRIPT)
-            .arg(3)
-            .arg(&user_key)
-            .arg(&session_key)
-            .arg(&sessions_key)
-            .arg(session_id.as_str())
-            .arg(ttl_seconds(ttl))
-            .arg(redis_presence_node_lease_prefix(&self.config.key_prefix))
-            .query_async::<i64>(&mut connection)
+        self.touch_route(connection_type, user_id, session_id, ttl, "")
             .await
-            .map_err(|error| redis_error("touch redis presence route", error))?;
-        Ok(if refreshed == 1 {
-            RouteRefresh::Refreshed
-        } else {
-            RouteRefresh::Lost
-        })
+    }
+
+    async fn touch_for_instance(
+        &self,
+        connection_type: &ConnectionType,
+        user_id: &UserId,
+        session_id: &SessionId,
+        ttl: Duration,
+        instance_id: &str,
+    ) -> Result<RouteRefresh> {
+        self.touch_route(connection_type, user_id, session_id, ttl, instance_id)
+            .await
     }
 
     // Locate every current route for one user 查询用户当前全部路由
@@ -898,8 +939,12 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
                 .map_err(|error| redis_error("locate redis presence session route", error))?;
             match payload {
                 Some(payload) => {
-                    let route: Route = serde_json::from_slice(&payload)?;
-                    if self.route_node_is_live(&mut connection, &route).await? {
+                    let stored: StoredRedisRoute = serde_json::from_slice(&payload)?;
+                    let route = stored.route;
+                    if self
+                        .route_node_is_live(&mut connection, &route, &stored.instance_id)
+                        .await?
+                    {
                         routes.push(route);
                     }
                 }
@@ -933,8 +978,12 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
                 .map_err(|error| redis_error("clean redis presence session index", error))?;
             return Ok(None);
         };
-        let route: Route = serde_json::from_slice(&payload)?;
-        if self.route_node_is_live(&mut connection, &route).await? {
+        let stored: StoredRedisRoute = serde_json::from_slice(&payload)?;
+        let route = stored.route;
+        if self
+            .route_node_is_live(&mut connection, &route, &stored.instance_id)
+            .await?
+        {
             Ok(Some(route))
         } else {
             Ok(None)
@@ -949,6 +998,31 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
     // List all live routes across connection systems from Redis 从 Redis 列出全部连接体系中的活跃路由
     async fn list_all_routes(&self) -> Result<Vec<Route>> {
         self.collect_session_routes(None).await
+    }
+
+    // Broadcast only retains distinct node-instance candidates 广播查询仅保留去重的节点实例候选
+    async fn broadcast_nodes(
+        &self,
+        connection_type: Option<&ConnectionType>,
+    ) -> Result<Vec<NodeId>> {
+        let mut candidates = HashSet::new();
+        self.scan_session_routes(|stored| {
+            if !stored.instance_id.is_empty()
+                && connection_type.is_none_or(|expected| &stored.route.connection_type == expected)
+            {
+                candidates.insert((stored.route.node_id, stored.instance_id));
+            }
+        })
+        .await?;
+        let owners = self
+            .load_node_owners(candidates.iter().map(|(node, _)| node.clone()).collect())
+            .await?;
+        Ok(candidates
+            .into_iter()
+            .filter_map(|(node, instance)| (owners.get(&node) == Some(&instance)).then_some(node))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect())
     }
 
     // List route-owning nodes from Redis 从 Redis 列出拥有路由的节点
@@ -1039,11 +1113,16 @@ impl NodePublisherAdapter for RedisNodePublisherAdapter {
         let mut connection = self.connection.clone();
         let channel = self.channel_for_node(node_id);
         let payload = serde_json::to_vec(&envelope)?;
-        // Ignore subscriber count because delivery fanout is Redis-owned 忽略订阅者数量，因为投递扇出由 Redis 负责
-        let _: usize = connection
+        // A successful command with no subscribers did not reach any target 零订阅者时命令成功也没有触达目标
+        let subscribers: usize = connection
             .publish(channel, payload)
             .await
             .map_err(|error| redis_error("publish redis cluster envelope", error))?;
+        if subscribers == 0 {
+            return Err(RustWingError::Cluster(
+                "redis node channel has no active subscribers".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1070,7 +1149,8 @@ impl RedisNodeSubscriberAdapter {
     // Consume messages for one node until the Pub/Sub stream ends 为指定节点持续消费消息直到订阅流结束
     pub async fn run_for_node(&self, node_id: NodeId, wing: RustWing) -> Result<()> {
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let (status_tx, _status_rx) = watch::channel(NodeSubscriberStatus::Starting);
+        let (status_tx, _status_rx) =
+            NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Starting);
         self.run_for_node_until_stop(
             node_id,
             wing,
@@ -1091,7 +1171,8 @@ impl RedisNodeSubscriberAdapter {
     pub fn spawn_for_node(&self, node_id: NodeId, wing: RustWing) -> RedisNodeSubscriberHandle {
         let subscriber = self.clone();
         let (stop, stop_rx) = watch::channel(false);
-        let (status_tx, status) = watch::channel(NodeSubscriberStatus::Starting);
+        let (status_tx, status) =
+            NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Starting);
         let stats = NodeSubscriberStats::default();
         let task_stats = stats.clone();
         let task = tokio::spawn(async move {
@@ -1119,11 +1200,13 @@ impl RedisNodeSubscriberAdapter {
         node_id: NodeId,
         wing: RustWing,
     ) -> Result<RedisNodeSubscriberHandle> {
+        wing.set_node_subscriber_ready(false);
         let channel = self.channel_for_node(&node_id);
         let pubsub = self.subscribe_node_channel(&channel, 1).await?;
         let subscriber = self.clone();
         let (stop, stop_rx) = watch::channel(false);
-        let (status_tx, status) = watch::channel(NodeSubscriberStatus::Running);
+        let (status_tx, status) =
+            NodeSubscriberState::channel(&wing, NodeSubscriberStatus::Running);
         let stats = NodeSubscriberStats::default();
         let task_stats = stats.clone();
         let task = tokio::spawn(async move {
@@ -1152,7 +1235,7 @@ impl RedisNodeSubscriberAdapter {
         node_id: NodeId,
         wing: RustWing,
         mut stop_rx: watch::Receiver<bool>,
-        status: watch::Sender<NodeSubscriberStatus>,
+        status: NodeSubscriberState,
         stats: NodeSubscriberStats,
         mut initial_pubsub: Option<PubSub>,
     ) -> Result<()> {
@@ -1160,7 +1243,7 @@ impl RedisNodeSubscriberAdapter {
         let mut reconnect_attempt = 0_u32;
         loop {
             if subscriber_stop_requested(&stop_rx) {
-                let _ = status.send(NodeSubscriberStatus::Stopped);
+                status.send(NodeSubscriberStatus::Stopped);
                 break;
             }
 
@@ -1173,18 +1256,18 @@ impl RedisNodeSubscriberAdapter {
             };
             let result = match pubsub {
                 Ok(pubsub) => {
-                    let _ = status.send(NodeSubscriberStatus::Running);
+                    status.send(NodeSubscriberStatus::Running);
                     Self::consume_node_channel(pubsub, &wing, &mut stop_rx, &stats).await
                 }
                 Err(error) => Err(error),
             };
 
             if subscriber_stop_requested(&stop_rx) {
-                let _ = status.send(NodeSubscriberStatus::Stopped);
+                status.send(NodeSubscriberStatus::Stopped);
                 break;
             }
             stats.record_reconnect();
-            let _ = status.send(NodeSubscriberStatus::Reconnecting);
+            status.send(NodeSubscriberStatus::Reconnecting);
             if result.is_err() {
                 stats.record_consume_failed();
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -1193,7 +1276,7 @@ impl RedisNodeSubscriberAdapter {
             }
             let delay = redis_subscriber_reconnect_delay(reconnect_attempt);
             if wait_for_subscriber_reconnect_delay(delay, &mut stop_rx).await {
-                let _ = status.send(NodeSubscriberStatus::Stopped);
+                status.send(NodeSubscriberStatus::Stopped);
                 break;
             }
         }
@@ -1273,18 +1356,26 @@ impl RedisNodeSubscriberHandle {
     }
 
     // Ask the subscriber task to stop and wait for it 请求订阅任务停止并等待结束
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
         let _ = self.stop.send(true);
-        self.task
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
             .await
+            .map_err(|_| RustWingError::Timeout("node subscriber shutdown"))?
             .map_err(|error| RustWingError::Cluster(format!("redis subscriber task: {error}")))?
     }
 
     // Wait for the subscriber task to finish without sending a stop signal 等待订阅任务自行结束且不发送停止信号
-    pub async fn join(self) -> Result<()> {
-        self.task
+    pub async fn join(mut self) -> Result<()> {
+        (&mut self.task)
             .await
             .map_err(|error| RustWingError::Cluster(format!("redis subscriber task: {error}")))?
+    }
+}
+
+// Dropping or cancelling shutdown must not detach the subscriber task 释放句柄或取消关闭不得遗留订阅任务
+impl Drop for RedisNodeSubscriberHandle {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -1440,15 +1531,16 @@ fn ttl_seconds(ttl: Duration) -> i64 {
     seconds.max(1) as i64
 }
 
-// Build the Redis hash key for one connection-user pair 构建单个连接体系用户的 Redis hash key
+// Prefix the connection type with its byte length to keep embedded delimiters unambiguous 用连接体系字节长度前缀消除内嵌分隔符歧义
 fn redis_presence_user_key(
     key_prefix: &str,
     connection_type: &ConnectionType,
     user_id: &UserId,
 ) -> String {
     format!(
-        "{}:user:{}:{}",
+        "{}:user:{}:{}:{}",
         redis_presence_namespace(key_prefix),
+        connection_type.as_str().len(),
         connection_type.as_str(),
         user_id.as_str()
     )
@@ -1494,7 +1586,7 @@ fn redis_presence_node_lease_prefix(key_prefix: &str) -> String {
 
 // Build the versioned same-slot namespace for all presence keys 构建全部在线路由 key 共用的版本化同槽命名空间
 fn redis_presence_namespace(key_prefix: &str) -> String {
-    format!("{{{key_prefix}:presence}}:v2")
+    format!("{{{key_prefix}:presence}}:v3")
 }
 
 // Build the Redis channel for one node 构建单个节点的 Redis 频道
@@ -1505,6 +1597,389 @@ fn redis_node_channel(channel_prefix: &str, node_id: &NodeId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Storage ownership metadata stays outside the public routing value 存储归属元数据不进入公开路由值
+    #[test]
+    fn stored_route_keeps_private_instance_owner() {
+        let stored: StoredRedisRoute = serde_json::from_value(serde_json::json!({
+            "connection_type": "default", "user_id": "alice", "client_id": null,
+            "session_id": "session-a", "node_id": "node-a", "instance_id": "instance-a"
+        }))
+        .unwrap();
+        assert_eq!(stored.instance_id, "instance-a");
+        assert_eq!(stored.route.session_id, SessionId::from("session-a"));
+        assert!(
+            serde_json::to_value(stored.route)
+                .unwrap()
+                .get("instance_id")
+                .is_none()
+        );
+    }
+
+    // Execute ownership scripts against an explicitly configured existing Redis 在显式配置的现有 Redis 上执行归属脚本
+    #[tokio::test]
+    #[ignore = "requires RUST_WING_TEST_REDIS_URL pointing to a test Redis"]
+    async fn redis_node_takeover_fences_routes() {
+        let url = std::env::var("RUST_WING_TEST_REDIS_URL").expect("set RUST_WING_TEST_REDIS_URL");
+        let config = RedisPresenceConfig::new(url).with_key_prefix(NodeId::generate().as_str());
+        let presence = RedisPresenceAdapter::connect(config).await.unwrap();
+        let publisher = RedisNodePublisherAdapter::connect(
+            RedisPublisherConfig::from_deployment(presence.config.deployment.clone())
+                .with_channel_prefix(presence.config.key_prefix.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            publisher
+                .publish(
+                    &NodeId::from("unsubscribed"),
+                    ClusterEnvelope::new_for_broadcast_all(rust_wing_core::OutboundFrame::text(
+                        "test"
+                    ))
+                )
+                .await
+                .is_err()
+        );
+        let ttl = Duration::from_secs(10);
+        let route = Route {
+            connection_type: ConnectionType::default(),
+            user_id: "alice".into(),
+            client_id: None,
+            session_id: "old-session".into(),
+            node_id: "node-a".into(),
+        };
+        presence
+            .register_node(&route.node_id, "old", ttl)
+            .await
+            .unwrap();
+        presence
+            .claim_for_instance(route.clone(), ConnectionPolicy::UniqueUser, ttl, "old")
+            .await
+            .unwrap();
+        assert_eq!(
+            presence.locate_session(&route.session_id).await.unwrap(),
+            Some(route.clone())
+        );
+        assert_eq!(
+            presence
+                .touch_for_instance(
+                    &route.connection_type,
+                    &route.user_id,
+                    &route.session_id,
+                    ttl,
+                    "old"
+                )
+                .await
+                .unwrap(),
+            RouteRefresh::Refreshed
+        );
+        presence
+            .unregister_node(&route.node_id, "old")
+            .await
+            .unwrap();
+        presence
+            .register_node(&route.node_id, "new", ttl)
+            .await
+            .unwrap();
+        assert!(
+            presence
+                .locate(&route.connection_type, &route.user_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            presence
+                .locate_session(&route.session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(presence.list_all_routes().await.unwrap().is_empty());
+        assert_eq!(
+            presence
+                .touch_for_instance(
+                    &route.connection_type,
+                    &route.user_id,
+                    &route.session_id,
+                    ttl,
+                    "old"
+                )
+                .await
+                .unwrap(),
+            RouteRefresh::Lost
+        );
+        let current = Route {
+            session_id: "new-session".into(),
+            ..route.clone()
+        };
+        presence
+            .claim_for_instance(current.clone(), ConnectionPolicy::UniqueUser, ttl, "new")
+            .await
+            .unwrap();
+        assert!(
+            presence
+                .claim_for_instance(route, ConnectionPolicy::UniqueUser, ttl, "old")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            presence
+                .touch_for_instance(
+                    &current.connection_type,
+                    &current.user_id,
+                    &current.session_id,
+                    ttl,
+                    "old"
+                )
+                .await
+                .unwrap(),
+            RouteRefresh::Lost
+        );
+        assert_eq!(
+            presence.locate_session(&current.session_id).await.unwrap(),
+            Some(current.clone())
+        );
+        // Identical legacy concatenations must remain separate under UniqueUser 旧拼接结果相同的组合在 UniqueUser 下仍须独立
+        let left = Route {
+            connection_type: "a:b".into(),
+            user_id: "c".into(),
+            session_id: "left-session".into(),
+            ..current.clone()
+        };
+        let right = Route {
+            connection_type: "a".into(),
+            user_id: "b:c".into(),
+            session_id: "right-session".into(),
+            ..current.clone()
+        };
+        for route in [&left, &right] {
+            let claim = presence
+                .claim_for_instance(route.clone(), ConnectionPolicy::UniqueUser, ttl, "new")
+                .await
+                .unwrap();
+            assert!(claim.displaced.is_empty());
+            assert_eq!(
+                presence
+                    .locate(&route.connection_type, &route.user_id)
+                    .await
+                    .unwrap(),
+                vec![route.clone()]
+            );
+            assert_eq!(
+                presence
+                    .touch_for_instance(
+                        &route.connection_type,
+                        &route.user_id,
+                        &route.session_id,
+                        ttl,
+                        "new"
+                    )
+                    .await
+                    .unwrap(),
+                RouteRefresh::Refreshed
+            );
+        }
+        assert_eq!(
+            presence
+                .locate(&left.connection_type, &left.user_id)
+                .await
+                .unwrap(),
+            vec![left.clone()]
+        );
+        presence
+            .remove(&left.connection_type, &left.user_id, &left.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            presence
+                .locate(&right.connection_type, &right.user_id)
+                .await
+                .unwrap(),
+            vec![right.clone()]
+        );
+        presence
+            .remove(&right.connection_type, &right.user_id, &right.session_id)
+            .await
+            .unwrap();
+        presence
+            .remove(
+                &current.connection_type,
+                &current.user_id,
+                &current.session_id,
+            )
+            .await
+            .unwrap();
+        presence
+            .unregister_node(&current.node_id, "new")
+            .await
+            .unwrap();
+        // The test prefix is unique and only its non-expiring indexes remain 测试前缀唯一，仅非过期索引需要额外清理
+        let mut connection = presence.connection.clone();
+        redis::cmd("DEL")
+            .arg(presence.key_for_sessions())
+            .arg(presence.key_for_nodes())
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+    }
+
+    // Exercise pagination, node deduplication, stale ids, and lease takeover on an existing Redis 在现有 Redis 上验证分页、节点去重、失效标识与租约接管
+    #[tokio::test]
+    #[ignore = "requires RUST_WING_TEST_REDIS_URL pointing to a test Redis"]
+    async fn redis_broadcast_nodes_scan_multiple_pages() {
+        let url = std::env::var("RUST_WING_TEST_REDIS_URL").expect("set RUST_WING_TEST_REDIS_URL");
+        let presence = RedisPresenceAdapter::connect(
+            RedisPresenceConfig::new(url).with_key_prefix(NodeId::generate().as_str()),
+        )
+        .await
+        .unwrap();
+        let ttl = Duration::from_secs(60);
+        let default_type = ConnectionType::default();
+        let game_type = ConnectionType::from("game");
+        let node_a = NodeId::from("node-a");
+        let node_b = NodeId::from("node-b");
+        for node in [&node_a, &node_b] {
+            presence.register_node(node, "original", ttl).await.unwrap();
+        }
+        let mut routes = Vec::new();
+        for index in 0..(REDIS_ROUTE_BATCH_SIZE + 17) {
+            let route = Route {
+                connection_type: default_type.clone(),
+                user_id: format!("user-{index}").into(),
+                client_id: None,
+                session_id: format!("session-{index}").into(),
+                node_id: node_a.clone(),
+            };
+            presence.register(route.clone(), ttl).await.unwrap();
+            routes.push(route);
+        }
+        let game = Route {
+            connection_type: game_type.clone(),
+            session_id: "game-session".into(),
+            node_id: node_b.clone(),
+            ..routes[0].clone()
+        };
+        presence.register(game.clone(), ttl).await.unwrap();
+        routes.push(game);
+        // Leave a stale member in the global session index 在全局会话索引中留下一个失效成员
+        let mut connection = presence.connection.clone();
+        redis::cmd("DEL")
+            .arg(presence.key_for_session(&routes[0].session_id))
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            presence.broadcast_nodes(Some(&default_type)).await.unwrap(),
+            vec![node_a.clone()]
+        );
+        assert_eq!(
+            presence.broadcast_nodes(Some(&game_type)).await.unwrap(),
+            vec![node_b.clone()]
+        );
+        let all = presence
+            .broadcast_nodes(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert_eq!(all, HashSet::from([node_a.clone(), node_b.clone()]));
+        let listed = presence.list_all_routes().await.unwrap();
+        assert_eq!(listed.len(), REDIS_ROUTE_BATCH_SIZE + 17);
+        assert_eq!(
+            listed
+                .iter()
+                .map(|route| route.session_id.clone())
+                .collect::<HashSet<_>>()
+                .len(),
+            listed.len()
+        );
+        let stale: bool = connection
+            .sismember(presence.key_for_sessions(), routes[0].session_id.as_str())
+            .await
+            .unwrap();
+        assert!(!stale);
+        presence.unregister_node(&node_a, "original").await.unwrap();
+        presence
+            .register_node(&node_a, "replacement", ttl)
+            .await
+            .unwrap();
+        assert!(
+            presence
+                .broadcast_nodes(Some(&default_type))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            presence.broadcast_nodes(None).await.unwrap(),
+            vec![node_b.clone()]
+        );
+        for route in routes {
+            presence
+                .remove(&route.connection_type, &route.user_id, &route.session_id)
+                .await
+                .unwrap();
+        }
+        assert!(presence.broadcast_nodes(None).await.unwrap().is_empty());
+        presence
+            .unregister_node(&node_a, "replacement")
+            .await
+            .unwrap();
+        presence.unregister_node(&node_b, "original").await.unwrap();
+        redis::cmd("DEL")
+            .arg(presence.key_for_sessions())
+            .arg(presence.key_for_nodes())
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+    }
+
+    // Delimiters inside identifiers must not merge independent routing buckets 标识内的分隔符不得合并独立路由桶
+    #[test]
+    fn presence_user_keys_isolate_delimiter_boundaries() {
+        let first = redis_presence_user_key(
+            "rust-wing",
+            &ConnectionType::from("a:b"),
+            &UserId::from("c"),
+        );
+        let second = redis_presence_user_key(
+            "rust-wing",
+            &ConnectionType::from("a"),
+            &UserId::from("b:c"),
+        );
+        assert_ne!(first, second);
+    }
+
+    // Length boundaries keep Unicode, empty components, and escape-like values distinct 长度边界保证 Unicode、空值与类似转义的内容保持独立
+    #[test]
+    fn presence_user_keys_are_unique_for_identifier_pairs() {
+        let values = [
+            "",
+            "a",
+            "a:b",
+            "b:c",
+            ":",
+            "::",
+            "%3A",
+            "1:a",
+            "用户:一",
+            "{user}",
+        ];
+        let keys = values
+            .iter()
+            .flat_map(|system| {
+                values.iter().map(move |user| {
+                    redis_presence_user_key(
+                        "rust-wing",
+                        &ConnectionType::from(*system),
+                        &UserId::from(*user),
+                    )
+                })
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(keys.len(), values.len() * values.len());
+    }
 
     // Redis config rejects empty URLs Redis 配置会拒绝空地址
     #[test]
@@ -1587,7 +2062,7 @@ mod tests {
         );
 
         assert_ne!(admin, game);
-        assert_eq!(admin, "{rust-wing:presence}:v2:user:admin:alice");
+        assert_eq!(admin, "{rust-wing:presence}:v3:user:5:admin:alice");
     }
 
     // Every presence key uses the same Redis Cluster hash tag 全部在线路由 key 使用相同 Redis Cluster Hash Tag
@@ -1616,7 +2091,7 @@ mod tests {
             session_prefix,
             lease_prefix,
         ] {
-            assert!(key.starts_with("{rust-wing:presence}:v2:"));
+            assert!(key.starts_with("{rust-wing:presence}:v3:"));
         }
     }
 
@@ -1660,11 +2135,135 @@ mod tests {
         );
     }
 
+    // Redis runtime validates enabled cluster settings before opening connections Redis 运行时会在建立连接前校验启用的集群配置
+    #[tokio::test]
+    async fn redis_runtime_rejects_invalid_core_before_connecting() {
+        let config = RustWingConfig::default().with_cluster_route_ttl(Duration::from_secs(30));
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            redis_rust_wing_from_config(config, "redis://127.0.0.1:0"),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Ok(Err(RustWingError::InvalidConfig(message))) if message.contains("route_ttl")
+        ));
+    }
+
+    // Publisher settings are checked before the presence connection 发布配置会在连接在线路由后端前校验
+    #[tokio::test]
+    async fn redis_parts_reject_invalid_publisher_before_connecting() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            redis_cluster_parts_from_config(
+                RedisPresenceConfig::new("redis://127.0.0.1:0"),
+                RedisPublisherConfig::new("redis://127.0.0.1:0").with_channel_prefix(" "),
+            ),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Ok(Err(RustWingError::InvalidConfig(message))) if message.contains("channel_prefix")
+        ));
+    }
+
     // Redis runtime rejects empty URLs before connecting Redis 运行时会在连接前拒绝空地址
     #[tokio::test]
     async fn redis_runtime_rejects_empty_backend_url() {
         let result = redis_rust_wing_from_config(RustWingConfig::default(), " ").await;
 
         assert!(matches!(result, Err(RustWingError::InvalidConfig(_))));
+    }
+}
+
+impl RedisPresenceAdapter {
+    // Compare lease ownership inside the same atomic route claim 在同一次原子路由仲裁中比较租约归属
+    async fn claim_route(
+        &self,
+        route: Route,
+        policy: ConnectionPolicy,
+        ttl: Duration,
+        instance_id: &str,
+    ) -> Result<RouteClaim> {
+        let mut connection = self.connection.clone();
+        let user_key = self.key_for_user(&route.connection_type, &route.user_id);
+        let session_key = self.key_for_session(&route.session_id);
+        let sessions_key = self.key_for_sessions();
+        let nodes_key = self.key_for_nodes();
+        let field = route.session_id.as_str().to_owned();
+        let payload = serde_json::to_vec(&route)?;
+        let (client_present, client_id) = route
+            .client_id
+            .as_ref()
+            .map(|client_id| ("1", client_id.as_str()))
+            .unwrap_or(("0", ""));
+        let policy = match policy {
+            ConnectionPolicy::UniqueUser => "unique_user",
+            ConnectionPolicy::UniqueClient => "unique_client",
+            ConnectionPolicy::MultiSession => "multi_session",
+        };
+        let displaced_payloads = redis::cmd("EVAL")
+            .arg(REDIS_CLAIM_ROUTE_SCRIPT)
+            .arg(4)
+            .arg(&user_key)
+            .arg(&session_key)
+            .arg(&sessions_key)
+            .arg(&nodes_key)
+            .arg(&field)
+            .arg(&payload)
+            .arg(ttl_seconds(ttl))
+            .arg(policy)
+            .arg(client_present)
+            .arg(client_id)
+            .arg(redis_presence_session_prefix(&self.config.key_prefix))
+            .arg(route.node_id.as_str())
+            .arg(redis_presence_node_lease_prefix(&self.config.key_prefix))
+            .arg(instance_id)
+            .query_async::<Vec<Vec<u8>>>(&mut connection)
+            .await
+            .map_err(|error| redis_error("claim redis presence route", error))?;
+        let displaced = displaced_payloads
+            .into_iter()
+            .map(|payload| serde_json::from_slice(&payload))
+            .collect::<std::result::Result<Vec<Route>, _>>()?;
+        Ok(RouteClaim { displaced })
+    }
+}
+
+impl RedisPresenceAdapter {
+    // Compare the stored route owner against the current node lease 比较已存路由归属与当前节点租约
+    async fn touch_route(
+        &self,
+        connection_type: &ConnectionType,
+        user_id: &UserId,
+        session_id: &SessionId,
+        ttl: Duration,
+        instance_id: &str,
+    ) -> Result<RouteRefresh> {
+        // Clone the manager because Redis commands need a mutable connection 克隆连接管理器以满足命令的可变访问
+        let mut connection = self.connection.clone();
+        let user_key = self.key_for_user(connection_type, user_id);
+        let session_key = self.key_for_session(session_id);
+        let sessions_key = self.key_for_sessions();
+        let refreshed = redis::cmd("EVAL")
+            .arg(REDIS_REFRESH_ROUTE_SCRIPT)
+            .arg(3)
+            .arg(&user_key)
+            .arg(&session_key)
+            .arg(&sessions_key)
+            .arg(session_id.as_str())
+            .arg(ttl_seconds(ttl))
+            .arg(redis_presence_node_lease_prefix(&self.config.key_prefix))
+            .arg(instance_id)
+            .query_async::<i64>(&mut connection)
+            .await
+            .map_err(|error| redis_error("touch redis presence route", error))?;
+        Ok(if refreshed == 1 {
+            RouteRefresh::Refreshed
+        } else {
+            RouteRefresh::Lost
+        })
     }
 }

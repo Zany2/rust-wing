@@ -1,4 +1,4 @@
-﻿use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -202,4 +202,77 @@ impl NodePublisherAdapter for RecordingPublisher {
             .push((node_id.clone(), envelope));
         Ok(())
     }
+}
+
+// The adapter bridge must preserve instance checks rather than use trait fallbacks 适配器桥接必须保留实例校验而不是使用契约回退
+#[tokio::test]
+async fn memory_bridge_fences_reused_node_id() {
+    use rust_wing_adapter::PresenceStoreBridge;
+    use rust_wing_core::PresenceStore;
+
+    let presence = PresenceStoreBridge::new(MemoryPresenceAdapter::new());
+    let ttl = Duration::from_secs(60);
+    let route = Route {
+        connection_type: ConnectionType::default(),
+        user_id: "alice".into(),
+        client_id: None,
+        session_id: "old-session".into(),
+        node_id: "node-a".into(),
+    };
+    presence
+        .register_node(&route.node_id, "old", ttl)
+        .await
+        .unwrap();
+    presence
+        .claim_for_instance(route.clone(), ConnectionPolicy::UniqueUser, ttl, "old")
+        .await
+        .unwrap();
+    presence
+        .unregister_node(&route.node_id, "old")
+        .await
+        .unwrap();
+    presence
+        .register_node(&route.node_id, "new", ttl)
+        .await
+        .unwrap();
+    assert!(
+        presence
+            .locate_session(&route.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(presence.list_all_routes().await.unwrap().is_empty());
+    assert_eq!(
+        presence
+            .touch_for_instance(
+                &route.connection_type,
+                &route.user_id,
+                &route.session_id,
+                ttl,
+                "old"
+            )
+            .await
+            .unwrap(),
+        RouteRefresh::Lost
+    );
+
+    let current = Route {
+        session_id: "new-session".into(),
+        ..route.clone()
+    };
+    presence
+        .claim_for_instance(current.clone(), ConnectionPolicy::UniqueUser, ttl, "new")
+        .await
+        .unwrap();
+    assert!(
+        presence
+            .claim_for_instance(route, ConnectionPolicy::UniqueUser, ttl, "old")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        presence.locate_session(&current.session_id).await.unwrap(),
+        Some(current)
+    );
 }

@@ -1,5 +1,6 @@
-use std::sync::atomic::AtomicUsize;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -7,11 +8,12 @@ use tokio::task::JoinHandle;
 use crate::cluster::Cluster;
 use crate::config::RustWingConfig;
 use crate::error::{Result, RustWingError};
-use crate::identity::{Identity, UserId};
+use crate::identity::{Identity, SessionId, UserId};
 use crate::lifecycle::{DisconnectCause, SessionEvent};
 use crate::protocol::HeartbeatAckData;
 use crate::session::{AcceptedSession, Session};
 
+mod cleanup;
 mod delivery;
 mod disconnect;
 mod events;
@@ -21,13 +23,22 @@ mod query;
 mod registry;
 mod runtime;
 mod stats;
+mod transport;
 
+use cleanup::{CleanupCursor, PendingPresenceCleanup};
 use presence::generate_instance_id;
 use registry::Registry;
 use runtime::RuntimeState;
 pub use runtime::{RuntimeHealth, RuntimeStatus};
 use stats::RuntimeStats;
 pub use stats::StatsSnapshot;
+use transport::{BackgroundTask, TransportTasks};
+
+// Bound default shutdown even when a dependency stalls 依赖停滞时也限制默认关闭等待时间
+const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+// Retry route removal within a finite per-attempt deadline 在有限单次期限内重试路由删除
+const PRESENCE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+const PRESENCE_CLEANUP_ATTEMPTS: usize = 3;
 
 // Main connection manager 主连接管理器
 #[derive(Clone)]
@@ -38,6 +49,9 @@ pub struct RustWing {
 
 // Internal manager state 内部管理器状态
 pub(super) struct Inner {
+    // Fail fast before allocating sessions or waiting on user locks 分配会话或等待用户锁前快速拒绝过载
+    admission_slots: tokio::sync::Semaphore,
+    connection_slots: Arc<tokio::sync::Semaphore>,
     // Normalized runtime configuration 归一化后的运行配置
     config: RustWingConfig,
     // Optional cluster dependencies 可选集群依赖
@@ -48,8 +62,6 @@ pub(super) struct Inner {
     session_events: broadcast::Sender<SessionEvent>,
     // Runtime counters for lightweight observability 轻量可观测性使用的运行计数器
     stats: RuntimeStats,
-    // Cursor used to shard maintenance scans 维护分片扫描使用的游标
-    maintenance_cursor: AtomicUsize,
     // Runtime instance identifier used for node lease ownership 用于节点租约归属的运行实例标识
     instance_id: String,
     // Stop signal for the background node lease refresher 节点租约后台刷新任务的停止信号
@@ -64,6 +76,68 @@ pub(super) struct Inner {
     runtime: RuntimeState,
     // Serialize repeated shutdown requests 串行化重复关闭请求
     shutdown_lock: tokio::sync::Mutex<()>,
+    // Drain in-flight admissions before shutdown snapshots sessions 关闭获取会话快照前等待接入操作结束
+    admission_lock: tokio::sync::RwLock<()>,
+    // Transports remain tracked after their sessions leave the registry 会话离开注册表后仍跟踪其传输任务
+    transports: TransportTasks,
+    // Retain failed or cancelled cleanups for automatic and explicit retries 保留失败或取消的清理，供自动及显式重试
+    pending_presence_cleanup: Mutex<BTreeMap<SessionId, Arc<PendingPresenceCleanup>>>,
+    presence_cleanup_cursor: Mutex<CleanupCursor>,
+}
+
+// An unfinished admission must also roll back when its future is dropped 未完成接入的 future 被释放时也必须回滚
+struct PendingAdmission {
+    wing: RustWing,
+    session: Option<Session>,
+}
+
+impl PendingAdmission {
+    fn disarm(&mut self) {
+        self.session = None;
+    }
+}
+
+impl Drop for PendingAdmission {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.wing.inner.registry.remove(&session);
+            session.close("session admission cancelled");
+            // Persist the cleanup obligation before scheduling asynchronous deletion 调度异步删除前先保留清理责任
+            self.wing.spawn_presence_cleanup(session);
+        }
+    }
+}
+
+// Unconfirmed startup may already have acquired a lease 未确认的启动也可能已经获取租约
+struct PendingStartup(Option<RustWing>);
+
+impl PendingStartup {
+    async fn rollback(&mut self, error: RustWingError) -> RustWingError {
+        let result = match &self.0 {
+            Some(wing) => wing.shutdown().await,
+            None => return error,
+        };
+        self.0 = None;
+        match result {
+            Ok(_) => error,
+            Err(cleanup) => RustWingError::Cluster(format!(
+                "startup failed: {error}; startup rollback failed: {cleanup}"
+            )),
+        }
+    }
+}
+
+impl Drop for PendingStartup {
+    fn drop(&mut self) {
+        if let Some(wing) = self.0.take() {
+            wing.inner.runtime.mark_stopping();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = wing.shutdown().await;
+                });
+            }
+        }
+    }
 }
 
 // Delivery result split by local and remote routing 本地与远程路由拆分后的投递结果
@@ -122,12 +196,23 @@ impl RustWing {
         let (session_events, _) = broadcast::channel(config.session_event_capacity);
         Self {
             inner: Arc::new(Inner {
+                admission_slots: tokio::sync::Semaphore::new(
+                    config
+                        .limits
+                        .max_concurrent_admissions
+                        .min(tokio::sync::Semaphore::MAX_PERMITS),
+                ),
+                connection_slots: Arc::new(tokio::sync::Semaphore::new(
+                    config
+                        .limits
+                        .max_connections
+                        .min(tokio::sync::Semaphore::MAX_PERMITS),
+                )),
                 config,
                 cluster,
                 registry: Registry::default(),
                 session_events,
                 stats: RuntimeStats::default(),
-                maintenance_cursor: AtomicUsize::new(0),
                 instance_id: generate_instance_id(),
                 lease_stop: Mutex::new(None),
                 lease_task: Mutex::new(None),
@@ -135,6 +220,10 @@ impl RustWing {
                 maintenance_task: Mutex::new(None),
                 runtime: RuntimeState::new(cluster_enabled, maintenance_enabled),
                 shutdown_lock: tokio::sync::Mutex::new(()),
+                admission_lock: tokio::sync::RwLock::new(()),
+                transports: TransportTasks::default(),
+                pending_presence_cleanup: Mutex::new(BTreeMap::new()),
+                presence_cleanup_cursor: Mutex::new(CleanupCursor::default()),
             }),
         }
     }
@@ -151,12 +240,20 @@ impl RustWing {
                 "cluster.enabled requires cluster dependencies".into(),
             ));
         }
+        if config.cluster.enabled && tokio::runtime::Handle::try_current().is_err() {
+            return Err(RustWingError::InvalidConfig(
+                "cluster startup requires a Tokio runtime".into(),
+            ));
+        }
         let mut wing = Self::assemble(config, cluster);
-        wing.register_node_lease().await?;
-        wing.inner.runtime.mark_node_lease_healthy();
+        let mut pending = PendingStartup(Some(wing.clone()));
+        if let Err(error) = wing.register_node_lease().await {
+            return Err(pending.rollback(error).await);
+        }
         wing.start_maintenance();
         wing.inner.runtime.mark_running();
         wing.start_node_lease_refresher();
+        pending.0 = None;
         Ok(wing)
     }
 
@@ -168,6 +265,12 @@ impl RustWing {
     // Accept a new client session 接收新的客户端会话
     pub async fn accept(&self, identity: Identity) -> Result<AcceptedSession> {
         self.ensure_accepting()?;
+        let _admission_slot = self
+            .inner
+            .admission_slots
+            .try_acquire()
+            .map_err(|_| RustWingError::CapacityExceeded("concurrent admissions"))?;
+        let _admission_guard = self.inner.admission_lock.read().await;
         let _operation_guard = self
             .inner
             .registry
@@ -175,11 +278,24 @@ impl RustWing {
             .lock()
             .await;
         self.ensure_accepting()?;
-        let accepted = AcceptedSession::new(
+        let connection_slot = self
+            .inner
+            .connection_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RustWingError::CapacityExceeded("connections"))?;
+        let accepted = AcceptedSession::with_limits(
             self.inner.config.node_id.clone(),
             identity,
             self.inner.config.write_queue_capacity,
+            self.inner.config.limits.clone(),
+            Some(connection_slot),
+            self.inner.stats.traffic.clone(),
         );
+        let mut pending = PendingAdmission {
+            wing: self.clone(),
+            session: Some(accepted.session.clone()),
+        };
 
         let replaced = self.insert_session(accepted.session.clone());
         for session in replaced {
@@ -193,6 +309,7 @@ impl RustWing {
             Err(error) => {
                 self.rollback_unaccepted_session(&accepted.session, "presence claim failed")
                     .await;
+                pending.disarm();
                 return Err(error);
             }
         };
@@ -203,9 +320,18 @@ impl RustWing {
                 "cluster session replacement failed",
             )
             .await;
+            pending.disarm();
             return Err(error);
         }
 
+        if let Err(error) = self.ensure_accepting() {
+            self.rollback_unaccepted_session(&accepted.session, "runtime no longer ready")
+                .await;
+            pending.disarm();
+            return Err(error);
+        }
+
+        pending.disarm();
         self.emit_session_event(SessionEvent::Connected {
             session: accepted.session.snapshot(),
         });
@@ -229,11 +355,46 @@ impl RustWing {
 
     // Gracefully unregister local sessions and release the node lease 优雅注销本地会话并释放节点租约
     pub async fn shutdown(&self) -> Result<usize> {
-        let _shutdown_guard = self.inner.shutdown_lock.lock().await;
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_TIMEOUT).await
+    }
+
+    // Bound the whole shutdown; incomplete cleanup stays retryable in Stopping 限制整个关闭流程；未完成的清理保留在 Stopping 状态以供重试
+    pub async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _shutdown_guard = tokio::time::timeout_at(deadline, self.inner.shutdown_lock.lock())
+            .await
+            .map_err(|_| RustWingError::Timeout("runtime shutdown"))?;
         if self.runtime_status() == RuntimeStatus::Stopped {
             return Ok(0);
         }
         self.inner.runtime.mark_stopping();
+
+        // Notify sockets before waiting on admission or infrastructure 先通知 socket，再等待接入或基础设施
+        let sessions = self.all_sessions();
+        let session_count = sessions.len();
+        for session in sessions {
+            session.close(DisconnectCause::RuntimeShutdown.close_reason());
+        }
+        match tokio::time::timeout_at(deadline, self.shutdown_inner(session_count)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.inner.transports.abort_all();
+                for task in [&self.inner.lease_task, &self.inner.maintenance_task] {
+                    if let Some(task) = task
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                    {
+                        task.abort();
+                    }
+                }
+                Err(RustWingError::Timeout("runtime shutdown"))
+            }
+        }
+    }
+
+    async fn shutdown_inner(&self, session_count: usize) -> Result<usize> {
+        let _admission_guard = self.inner.admission_lock.write().await;
 
         if let Some(lease_stop) = self
             .inner
@@ -259,31 +420,32 @@ impl RustWing {
             .lease_task
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take();
+            .take()
+            .map(BackgroundTask::new);
         let maintenance_task = self
             .inner
             .maintenance_task
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take();
+            .take()
+            .map(BackgroundTask::new);
         let mut first_error = None;
         if let Some(task) = lease_task {
-            if let Err(error) = task.await {
-                first_error = Some(RustWingError::Cluster(format!(
-                    "node lease task failed: {error}"
-                )));
+            if let Err(error) = task.join("node lease task").await {
+                first_error = Some(error);
             }
         }
         if let Some(task) = maintenance_task {
-            if let Err(error) = task.await {
+            if let Err(error) = task.join("maintenance task").await {
                 if first_error.is_none() {
-                    first_error = Some(RustWingError::Cluster(format!(
-                        "maintenance task failed: {error}"
-                    )));
+                    first_error = Some(error);
                 }
             }
         }
 
+        if let Err(error) = self.retry_presence_cleanup().await {
+            first_error.get_or_insert(error);
+        }
         let sessions = self.all_sessions();
         for session in &sessions {
             if let Err(error) = self
@@ -295,15 +457,22 @@ impl RustWing {
                 }
             }
         }
+        self.inner.transports.wait().await;
+        // A transport may enqueue cleanup after the first snapshot 传输可能在首次快照后新增清理责任
+        if let Err(error) = self.retry_presence_cleanup().await {
+            first_error.get_or_insert(error);
+        }
         if let Err(error) = self.unregister_node_lease().await {
             if first_error.is_none() {
                 first_error = Some(error);
             }
         }
-        self.inner.runtime.mark_stopped();
         match first_error {
             Some(error) => Err(error),
-            None => Ok(sessions.len()),
+            None => {
+                self.inner.runtime.mark_stopped();
+                Ok(session_count)
+            }
         }
     }
 
@@ -336,6 +505,15 @@ impl RustWing {
         cause: DisconnectCause,
     ) -> Result<bool> {
         let Some(removed) = self.inner.registry.remove(session) else {
+            if self
+                .inner
+                .pending_presence_cleanup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(session.id())
+            {
+                self.remove_queued_session_presence(session).await?;
+            }
             return Ok(false);
         };
         self.finalize_removed_session(&removed, cause).await?;
@@ -347,9 +525,8 @@ impl RustWing {
         session: &Session,
         cause: DisconnectCause,
     ) -> Result<()> {
-        let presence_result = self.remove_session_presence(session).await;
         self.close_removed_session(session, cause);
-        presence_result
+        self.remove_session_presence(session).await
     }
 
     pub(super) fn remove_local_session_with_cause(
@@ -365,21 +542,41 @@ impl RustWing {
         true
     }
 
+    // Keep cleanup obligations durable in memory without spawning one task per session 保留内存清理责任，不为每条会话生成任务
+    fn remove_local_session_and_queue_cleanup(
+        &self,
+        session: &Session,
+        cause: DisconnectCause,
+    ) -> bool {
+        let Some(removed) = self.inner.registry.remove(session) else {
+            return false;
+        };
+        self.close_removed_session(&removed, cause);
+        if self.inner.cluster.is_some() && self.inner.config.cluster.enabled {
+            self.queue_presence_cleanup(&removed);
+        }
+        true
+    }
+
     // Schedule distributed route cleanup for synchronous compatibility paths 为同步兼容路径安排分布式路由清理
     fn spawn_presence_cleanup(&self, session: Session) {
         if self.inner.cluster.is_none() || !self.inner.config.cluster.enabled {
             return;
         }
+        self.queue_presence_cleanup(&session);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let wing = self.clone();
         runtime.spawn(async move {
-            let _ = wing.remove_session_presence(&session).await;
+            let _ = wing.remove_queued_session_presence(&session).await;
         });
     }
 
     fn close_removed_session(&self, session: &Session, cause: DisconnectCause) {
+        if matches!(&cause, DisconnectCause::OutboundQueueFull) {
+            self.inner.stats.record_queue_full_disconnect();
+        }
         session.close(cause.close_reason());
         self.emit_session_event(SessionEvent::Disconnected {
             session: session.snapshot(),
@@ -389,20 +586,140 @@ impl RustWing {
 
     async fn rollback_unaccepted_session(&self, session: &Session, reason: &str) {
         let _ = self.inner.registry.remove(session);
-        let _ = self.remove_session_presence(session).await;
         session.close(reason);
+        let _ = self.remove_session_presence(session).await;
     }
 
     async fn remove_session_presence(&self, session: &Session) -> Result<()> {
+        if self.inner.cluster.is_some() && self.inner.config.cluster.enabled {
+            self.queue_presence_cleanup(session);
+        }
+        self.remove_queued_session_presence(session).await
+    }
+
+    // Replays must not recreate an obligation another cleanup already completed 重试不得重建其他清理已完成的责任
+    async fn remove_queued_session_presence(&self, session: &Session) -> Result<()> {
+        self.remove_queued_presence(session, false).await
+    }
+
+    async fn remove_queued_presence(&self, session: &Session, background: bool) -> Result<()> {
+        let entry = self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session.id())
+            .cloned();
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        let _operation = if background {
+            // Background work skips busy routes rather than queueing behind explicit calls 后台跳过忙碌路由，不排队阻塞显式调用
+            let Ok(guard) = entry.operation.try_lock() else {
+                return Ok(());
+            };
+            if !entry.is_due() {
+                return Ok(());
+            }
+            guard
+        } else {
+            entry.operation.lock().await
+        };
+        if !self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(session.id())
+        {
+            return Ok(());
+        }
+        let _retry = entry.retry_on_drop();
         if let Some(cluster) = &self.inner.cluster {
             if self.inner.config.cluster.enabled {
-                cluster
-                    .presence
-                    .remove(session.connection_type(), session.user_id(), session.id())
-                    .await?;
+                for attempt in 0..PRESENCE_CLEANUP_ATTEMPTS {
+                    if attempt > 0 {
+                        self.inner.stats.record_presence_cleanup_retry();
+                    }
+                    let result = tokio::time::timeout(
+                        PRESENCE_CLEANUP_TIMEOUT,
+                        cluster.presence.remove(
+                            session.connection_type(),
+                            session.user_id(),
+                            session.id(),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(RustWingError::Timeout("presence cleanup")));
+                    match result {
+                        Ok(()) => {
+                            self.inner
+                                .pending_presence_cleanup
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .remove(session.id());
+                            return Ok(());
+                        }
+                        Err(error) if attempt + 1 == PRESENCE_CLEANUP_ATTEMPTS => {
+                            self.inner
+                                .stats
+                                .record_presence_cleanup_failure(session.id(), &error);
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1)))
+                                .await
+                        }
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn queue_presence_cleanup(&self, session: &Session) {
+        self.inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(session.id().clone())
+            .or_insert_with(|| {
+                Arc::new(PendingPresenceCleanup::new(
+                    session.clone(),
+                    self.config().maintenance.interval,
+                ))
+            });
+    }
+
+    // Count exact routes still awaiting successful removal 统计仍等待成功删除的精确路由
+    pub fn pending_presence_cleanup_count(&self) -> usize {
+        self.inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    // Retry retained routes without repeating disconnect lifecycle events 重试保留的路由且不重复断开生命周期事件
+    pub async fn retry_presence_cleanup(&self) -> Result<usize> {
+        let sessions = self
+            .inner
+            .pending_presence_cleanup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .map(|entry| entry.session.clone())
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for session in &sessions {
+            if let Err(error) = self.remove_queued_session_presence(session).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(sessions.len()),
+        }
     }
 
     // Refresh activity and cluster presence 刷新活跃状态与集群在线状态

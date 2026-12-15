@@ -1,4 +1,7 @@
-﻿use std::net::SocketAddr;
+use std::net::SocketAddr;
+
+use std::future::IntoFuture;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
@@ -19,29 +22,32 @@ use serde::Serialize;
 use serde_json::json;
 
 #[cfg(feature = "redis")]
-use std::sync::Arc;
-
-#[cfg(feature = "redis")]
 use rust_wing_adapter::{RedisRustWing, redis_rust_wing_from_config};
 
 // Shared application state 共享应用状态
 #[derive(Clone)]
 struct AppState {
-    // Runtime keeps the core manager and optional Redis worker 运行时持有核心管理器和可选 Redis 工作者
-    runtime: RuntimeState,
+    // HTTP handlers share only the manager; main owns shutdown responsibility HTTP 处理器只共享管理器，main 持有关闭责任
+    wing: RustWing,
 }
 
 // Runtime variants used by the example 示例使用的运行时变体
-#[derive(Clone)]
 enum RuntimeState {
     // Local in-memory runtime 本地内存运行时
     Local(RustWing),
     // Redis-backed managed runtime Redis 托管运行时
     #[cfg(feature = "redis")]
-    Redis(Arc<RedisRustWing>),
+    Redis(RedisRustWing),
 }
 
 impl RuntimeState {
+    async fn shutdown(self) -> WingResult<usize> {
+        match self {
+            Self::Local(wing) => wing.shutdown().await,
+            #[cfg(feature = "redis")]
+            Self::Redis(runtime) => runtime.shutdown().await,
+        }
+    }
     // Borrow the active RustWing manager 借用当前激活的 RustWing 管理器
     fn wing(&self) -> RustWing {
         match self {
@@ -55,7 +61,7 @@ impl RuntimeState {
 impl AppState {
     // Borrow the active RustWing manager 借用当前激活的 RustWing 管理器
     fn wing(&self) -> RustWing {
-        self.runtime.wing()
+        self.wing.clone()
     }
 }
 
@@ -103,21 +109,78 @@ struct SessionResponse {
 }
 
 #[tokio::main]
-async fn main() {
-    let state = build_state().await.expect("build rust-wing runtime");
-    let app = build_router(state);
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let runtime = build_runtime().await?;
+    let app = build_router(AppState {
+        wing: runtime.wing(),
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    // Keep accepting health checks while the shutdown branch waits for propagation 摘流传播等待期间继续接收健康检查
+    let mut server = tokio::spawn(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .into_future(),
+    );
     println!("rust-wing example listening on http://{address}");
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .expect("bind example listener");
-    axum::serve(listener, app)
-        .await
-        .expect("run example server");
+    let shutdown_result = tokio::select! {
+        result = &mut server => {
+            // Server failure still requires explicit infrastructure cleanup HTTP 服务失败时仍需显式清理基础设施
+            drain_runtime(runtime, Duration::ZERO).await?;
+            result??;
+            return Ok(());
+        }
+        signal = shutdown_signal() => {
+            if let Err(error) = signal { eprintln!("shutdown signal listener failed: {error}"); }
+            drain_runtime(runtime, DRAIN_PROPAGATION_DELAY).await
+        }
+    };
+    let _ = stop.send(());
+    let server_result = tokio::time::timeout(HTTP_SHUTDOWN_TIMEOUT, &mut server).await;
+    if server_result.is_err() {
+        server.abort();
+        let _ = server.await;
+    }
+    // Retain a failed runtime cleanup result even if HTTP shutdown also times out HTTP 关闭也超时时仍保留运行时清理失败
+    shutdown_result?;
+    let http_result = server_result.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP shutdown timed out")
+    })?;
+    http_result??;
+    Ok(())
 }
 
-async fn build_state() -> rust_wing_core::Result<AppState> {
+// Example budgets; deployments must allow propagation plus runtime and HTTP shutdown 示例预算；部署须容纳摘流传播、运行时及 HTTP 关闭
+const DRAIN_PROPAGATION_DELAY: Duration = Duration::from_secs(5);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn drain_runtime(runtime: RuntimeState, propagation_delay: Duration) -> WingResult<usize> {
+    runtime.wing().start_draining();
+    tokio::time::sleep(propagation_delay).await;
+    tokio::time::timeout(RUNTIME_SHUTDOWN_TIMEOUT, runtime.shutdown())
+        .await
+        .map_err(|_| rust_wing_core::RustWingError::Timeout("example runtime shutdown"))?
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+async fn build_runtime() -> WingResult<RuntimeState> {
     let config =
         RustWingConfig::default().with_default_connection_policy(ConnectionPolicy::MultiSession);
 
@@ -125,15 +188,11 @@ async fn build_state() -> rust_wing_core::Result<AppState> {
     {
         if let Ok(url) = std::env::var("RUST_WING_REDIS_URL") {
             let runtime = redis_rust_wing_from_config(config.clone(), url).await?;
-            return Ok(AppState {
-                runtime: RuntimeState::Redis(Arc::new(runtime)),
-            });
+            return Ok(RuntimeState::Redis(runtime));
         }
     }
 
-    Ok(AppState {
-        runtime: RuntimeState::Local(RustWing::from_config(config).await?),
-    })
+    Ok(RuntimeState::Local(RustWing::from_config(config).await?))
 }
 
 // Build the example HTTP router 构建示例 HTTP 路由
@@ -301,5 +360,48 @@ impl AxumMessageHandler for EchoMessageHandler {
         )?;
         context.session.enqueue(message.to_text_frame()?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The example propagation window preserves delivery and then performs explicit shutdown 示例传播窗口保留投递，随后显式关闭
+    #[tokio::test]
+    async fn example_drain_window_keeps_delivery_before_shutdown() {
+        let wing = RustWing::new(RustWingConfig::default().with_maintenance_enabled(false));
+        let mut accepted = wing.accept_user("alice").await.unwrap();
+        let runtime = RuntimeState::Local(wing.clone());
+        let stopping = tokio::spawn(drain_runtime(runtime, Duration::from_millis(200)));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while wing.runtime_status() != rust_wing_core::RuntimeStatus::Draining {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!accepted.session.is_closed());
+        assert!(!wing.is_ready());
+        wing.send_to_user("alice", rust_wing_core::OutboundFrame::text("during drain"))
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.outbound.recv().await.unwrap().payload,
+            b"during drain"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), stopping)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert!(accepted.session.is_closed());
+        assert_eq!(
+            wing.runtime_status(),
+            rust_wing_core::RuntimeStatus::Stopped
+        );
     }
 }

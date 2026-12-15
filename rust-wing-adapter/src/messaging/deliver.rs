@@ -13,26 +13,42 @@ pub async fn process_external_message_payload(
     stats: &ExternalMessageConsumerStats,
     payload: impl AsRef<[u8]>,
 ) -> Option<DeliveryReport> {
+    process_external_message_payload_result(wing, stats, payload)
+        .await
+        .ok()
+}
+
+// Preserve typed failures for consumers that must stop before committing offsets 为提交 offset 前必须停止的消费者保留类型化错误
+pub(crate) async fn process_external_message_payload_result(
+    wing: &RustWing,
+    stats: &ExternalMessageConsumerStats,
+    payload: impl AsRef<[u8]>,
+) -> Result<DeliveryReport> {
     stats.record_received();
     let message = match external_message_from_json(payload) {
         Ok(message) => {
             stats.record_decoded();
             message
         }
-        Err(_) => {
+        Err(error) => {
             stats.record_decode_failed();
-            return None;
+            return Err(error);
         }
     };
 
     match deliver_external_message(wing, message).await {
         Ok(report) => {
-            stats.record_delivered();
-            Some(report)
+            // A decoded request is successful only when a target accepted it and no remote publish failed 仅在目标接受且没有远端发布失败时计入成功
+            if report.delivered() > 0 && report.remote_failures == 0 {
+                stats.record_delivered();
+            } else {
+                stats.record_deliver_failed();
+            }
+            Ok(report)
         }
-        Err(_) => {
+        Err(error) => {
             stats.record_deliver_failed();
-            None
+            Err(error)
         }
     }
 }

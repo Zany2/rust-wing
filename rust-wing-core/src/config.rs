@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use crate::error::{Result, RustWingError};
 use crate::identity::{ConnectionType, NodeId};
 
+mod limits;
+pub use limits::ResourceLimits;
+
 // Environment variable used to override the node id 覆盖节点标识使用的环境变量
 pub const RUST_WING_NODE_ID_ENV: &str = "RUST_WING_NODE_ID";
 
@@ -43,6 +46,8 @@ pub enum ConnectionPolicy {
 // Top-level runtime configuration 顶层运行配置
 #[derive(Debug, Clone)]
 pub struct RustWingConfig {
+    // Node and session resource budgets 节点与会话资源预算
+    pub limits: ResourceLimits,
     // Current node identifier 当前节点标识
     pub node_id: NodeId,
     // Interval between heartbeat checks 心跳检查间隔
@@ -93,6 +98,7 @@ impl Default for RustWingConfig {
     // Build default runtime settings 构建默认运行配置
     fn default() -> Self {
         Self {
+            limits: ResourceLimits::default(),
             node_id: NodeId::generate(),
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
@@ -183,6 +189,11 @@ impl MaintenanceConfig {
 }
 
 impl RustWingConfig {
+    // Set resource budgets; validate with from_config or validate 设置资源预算，通过 from_config 或 validate 校验
+    pub fn with_resource_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
     // Build default settings and apply supported environment overrides 构建默认配置并应用支持的环境覆盖
     pub fn from_env() -> Self {
         Self::default().with_node_id_from_env()
@@ -313,6 +324,7 @@ impl RustWingConfig {
 
     // Validate configuration relationships that normalization cannot infer 校验归一化无法推断的配置关系
     pub fn validate(&self) -> Result<()> {
+        self.limits.validate()?;
         if self.node_id.as_str().trim().is_empty() {
             return Err(RustWingError::InvalidConfig(
                 "node_id cannot be empty".into(),
@@ -338,10 +350,24 @@ impl RustWingConfig {
                 "write_queue_capacity cannot be zero".into(),
             ));
         }
+        // Tokio bounded queues use semaphore permits Tokio 有界队列受信号量许可数量限制
+        if self.write_queue_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(RustWingError::InvalidConfig(format!(
+                "write_queue_capacity cannot exceed {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            )));
+        }
         if self.session_event_capacity == 0 {
             return Err(RustWingError::InvalidConfig(
                 "session_event_capacity cannot be zero".into(),
             ));
+        }
+        // Tokio broadcast channels reserve half the index range Tokio 广播通道会保留一半索引范围
+        if self.session_event_capacity > usize::MAX / 2 {
+            return Err(RustWingError::InvalidConfig(format!(
+                "session_event_capacity cannot exceed {}",
+                usize::MAX / 2
+            )));
         }
         if self.maintenance.enabled && self.maintenance.interval.is_zero() {
             return Err(RustWingError::InvalidConfig(

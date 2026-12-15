@@ -1,4 +1,5 @@
 mod handlers;
+mod metrics;
 mod types;
 
 pub use types::{
@@ -10,8 +11,9 @@ use axum::Router;
 use axum::routing::{get, post};
 use handlers::{
     broadcast, broadcast_all, disconnect_client, disconnect_session, disconnect_system_client,
-    disconnect_system_user, disconnect_user, get_cluster_nodes, get_cluster_routes, get_stats,
-    get_system_cluster_routes, send_to_client, send_to_session, send_to_system_broadcast,
+    disconnect_system_user, disconnect_user, get_cluster_nodes, get_cluster_routes, get_liveness,
+    get_local_stats, get_metrics, get_readiness, get_stats, get_system_cluster_routes,
+    send_to_client, send_to_session, send_to_system_broadcast, send_to_system_client,
     send_to_system_user, send_to_user,
 };
 // Build a router for external message sending 构建外部消息发送路由器
@@ -42,11 +44,19 @@ pub fn send_api_router_with_state(state: AxumSendApiState) -> Router {
         .route("/disconnect/client", post(disconnect_client))
         .route("/disconnect/session", post(disconnect_session))
         .route("/stats", get(get_stats))
+        .route("/stats/local", get(get_local_stats))
+        .route("/metrics", get(get_metrics))
+        .route("/health/live", get(get_liveness))
+        .route("/health/ready", get(get_readiness))
         .route("/cluster/nodes", get(get_cluster_nodes))
         .route("/cluster/routes", get(get_cluster_routes))
         .route(
             "/systems/{connection_type}/send/user",
             post(send_to_system_user),
+        )
+        .route(
+            "/systems/{connection_type}/send/client",
+            post(send_to_system_client),
         )
         .route(
             "/systems/{connection_type}/broadcast",

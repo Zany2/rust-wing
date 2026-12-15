@@ -21,7 +21,9 @@ pub use cluster::{
     PresenceStore, Route, RouteClaim, RouteRefresh,
 };
 // Re-export config APIs 重导出配置接口
-pub use config::{ClusterConfig, ConnectionPolicy, MaintenanceConfig, RustWingConfig};
+pub use config::{
+    ClusterConfig, ConnectionPolicy, MaintenanceConfig, ResourceLimits, RustWingConfig,
+};
 // Re-export error APIs 重导出错误接口
 pub use error::{Result, RustWingError};
 // Re-export identity APIs 重导出身份接口
