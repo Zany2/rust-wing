@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -78,6 +79,22 @@ pub trait PresenceStoreAdapter: Send + Sync {
 
     // List nodes that currently own live routes 列出当前拥有活跃路由的节点
     async fn list_nodes(&self) -> Result<Vec<NodeId>>;
+
+    // Check ownership without renewing routes. Custom stores can batch exact reads 只读核对归属，不续期路由。自定义存储可批量精确查询
+    async fn live_session_ids_for_instance(
+        &self,
+        node: &NodeId,
+        _instance_id: &str,
+        candidates: &HashSet<SessionId>,
+    ) -> Result<HashSet<SessionId>> {
+        Ok(self
+            .list_all_routes()
+            .await?
+            .into_iter()
+            .filter(|route| &route.node_id == node && candidates.contains(&route.session_id))
+            .map(|route| route.session_id)
+            .collect())
+    }
 
     // Return distinct route-owning nodes for broadcast; backends can avoid loading full routes 返回广播使用的去重路由节点；后端可避免加载完整路由列表
     async fn broadcast_nodes(
@@ -229,6 +246,17 @@ where
     // List route-owning nodes through the adapter 通过适配器列出路由节点
     async fn list_nodes(&self) -> Result<Vec<NodeId>> {
         self.inner.list_nodes().await
+    }
+
+    async fn live_session_ids_for_instance(
+        &self,
+        node: &NodeId,
+        instance_id: &str,
+        candidates: &HashSet<SessionId>,
+    ) -> Result<HashSet<SessionId>> {
+        self.inner
+            .live_session_ids_for_instance(node, instance_id, candidates)
+            .await
     }
 
     async fn broadcast_nodes(

@@ -399,6 +399,17 @@ impl RustWingConfig {
                 "cluster node_lease_ttl cannot be zero".into(),
             ));
         }
+        let now = std::time::Instant::now();
+        if now.checked_add(self.cluster.route_ttl).is_none() {
+            return Err(RustWingError::InvalidConfig(
+                "cluster route_ttl exceeds clock range".into(),
+            ));
+        }
+        if now.checked_add(self.cluster.node_lease_ttl).is_none() {
+            return Err(RustWingError::InvalidConfig(
+                "cluster node_lease_ttl exceeds clock range".into(),
+            ));
+        }
         if self.cluster.enabled && self.cluster.route_ttl <= self.heartbeat_interval {
             return Err(RustWingError::InvalidConfig(
                 "cluster route_ttl must be greater than heartbeat_interval".into(),

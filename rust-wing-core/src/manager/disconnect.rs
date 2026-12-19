@@ -30,8 +30,7 @@ impl RustWing {
     ) -> Result<DeliveryReport> {
         let connection_type = connection_type.into();
         let user_id = user_id.into();
-        let reason = reason.into();
-        let cause = server_requested_cause(&reason);
+        let (reason, cause) = self.validated_disconnect(reason.into())?;
         let local_sessions = self
             .disconnect_local_user(&connection_type, &user_id, cause.clone())
             .await?;
@@ -77,8 +76,7 @@ impl RustWing {
         let connection_type = connection_type.into();
         let user_id = user_id.into();
         let client_id = client_id.map(Into::into);
-        let reason = reason.into();
-        let cause = server_requested_cause(&reason);
+        let (reason, cause) = self.validated_disconnect(reason.into())?;
         let local_sessions = self
             .disconnect_local_client(&connection_type, &user_id, client_id.clone(), cause.clone())
             .await?;
@@ -108,8 +106,7 @@ impl RustWing {
         session_id: &SessionId,
         reason: impl Into<Vec<u8>>,
     ) -> Result<DeliveryReport> {
-        let reason = reason.into();
-        let cause = server_requested_cause(&reason);
+        let (reason, cause) = self.validated_disconnect(reason.into())?;
         if let Some(session) = self.get_session(session_id)? {
             let removed = self.unregister_with_cause(&session, cause).await?;
             let report = DeliveryReport {
@@ -175,8 +172,7 @@ impl RustWing {
         reason: impl Into<Vec<u8>>,
     ) -> Result<DeliveryReport> {
         let connection_type = connection_type.into();
-        let reason = reason.into();
-        let cause = server_requested_cause(&reason);
+        let (reason, cause) = self.validated_disconnect(reason.into())?;
         let sessions = self
             .inner
             .registry
@@ -203,8 +199,7 @@ impl RustWing {
 
     // Disconnect every local and remote session 断开全部本地与远端会话
     pub async fn disconnect_all(&self, reason: impl Into<Vec<u8>>) -> Result<DeliveryReport> {
-        let reason = reason.into();
-        let cause = server_requested_cause(&reason);
+        let (reason, cause) = self.validated_disconnect(reason.into())?;
         let sessions = self.all_sessions();
         let mut local_sessions = 0;
         for session in &sessions {
@@ -239,15 +234,9 @@ impl RustWing {
                 continue;
             }
 
-            self.publish_cluster_envelope(
-                &route.node_id,
-                ClusterEnvelope::new_for_session(
-                    route.session_id.clone(),
-                    OutboundFrame::close("replaced by a newer connection"),
-                )
-                .with_disconnect_cause(DisconnectCause::Replaced),
-            )
-            .await?;
+            // The receiver derives the reason within its own frame budget 接收端按自身帧预算生成替换原因
+            self.publish_disconnect(&route, Vec::new(), DisconnectCause::Replaced)
+                .await?;
         }
 
         Ok(())
@@ -428,12 +417,15 @@ impl RustWing {
         )
         .await
     }
-}
 
-// Convert a close-frame payload into a typed server request cause 将关闭帧负载转换为类型化服务端请求原因
-fn server_requested_cause(reason: &[u8]) -> DisconnectCause {
-    DisconnectCause::ServerRequested {
-        reason: String::from_utf8_lossy(reason).into_owned(),
+    // Validate before changing either local sessions or remote routes 变更本地会话或远端路由前先校验
+    fn validated_disconnect(&self, reason: Vec<u8>) -> Result<(Vec<u8>, DisconnectCause)> {
+        let frame = OutboundFrame::close(reason);
+        self.validate_frame(&frame)?;
+        let cause = DisconnectCause::ServerRequested {
+            reason: String::from_utf8_lossy(&frame.payload).into_owned(),
+        };
+        Ok((frame.payload, cause))
     }
 }
 

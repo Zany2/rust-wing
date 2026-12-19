@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod auth;
 mod send_api;
 mod websocket;
@@ -26,9 +28,7 @@ use axum::response::{IntoResponse, Response};
 #[cfg(test)]
 use rust_wing_core::{HEARTBEAT_EVENT, Identity, MessageType, OutboundFrame, RustWing, WsMessage};
 #[cfg(test)]
-use websocket::{
-    axum_message_from_frame, handle_text_message, heartbeat_client_time, wait_for_socket_tasks,
-};
+use websocket::{axum_message_from_frame, handle_text_message, wait_for_socket_tasks};
 
 #[cfg(test)]
 mod tests;

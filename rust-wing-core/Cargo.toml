@@ -2,7 +2,9 @@
 name = "rust-wing-core"
 version.workspace = true
 edition.workspace = true
+description = "WebSocket session management, message routing and cluster contracts for RustWing"
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }

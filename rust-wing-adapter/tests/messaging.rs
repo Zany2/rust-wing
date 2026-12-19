@@ -5,6 +5,25 @@ use rust_wing_adapter::{
 use rust_wing_core::{ConnectionPolicy, FrameKind, OutboundFrame, RustWing, RustWingConfig};
 use serde_json::json;
 
+// Older producers can omit the default system 兼容省略默认连接体系的旧生产者
+#[test]
+fn external_binary_client_message_keeps_its_wire_format() {
+    let mut wire = json!({
+        "target": {"type": "client", "user_id": "alice", "client_id": "phone"},
+        "payload": {"kind": "binary", "data": [0, 255]}
+    });
+    let expected = ExternalMessage::binary(
+        ExternalMessageTarget::client("alice", Some("phone")),
+        [0, 255],
+    );
+    assert_eq!(
+        external_message_from_json(wire.to_string()).unwrap(),
+        expected
+    );
+    wire["target"]["connection_type"] = json!(null);
+    assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+}
+
 // External user messages deliver through RustWing 外部用户消息会通过 RustWing 投递
 #[tokio::test]
 async fn external_user_message_delivers_to_default_user() {

@@ -8,6 +8,7 @@ This document shows the current source architecture after the multi-connection-s
 flowchart TB
     App["Application / rust-wing-example"]
     Axum["rust-wing-axum<br/>WebSocket integration"]
+    Warp["warp_gateway example<br/>Warp filters and WebSocket"]
     Core["rust-wing-core<br/>connection, session, routing, protocol"]
     Adapter["rust-wing-adapter<br/>infrastructure bridges"]
     Redis["Redis<br/>optional backend"]
@@ -15,6 +16,8 @@ flowchart TB
     Kafka["Kafka<br/>optional node transport"]
 
     App --> Axum
+    App -. warp feature .-> Warp
+    Warp --> Core
     App --> Core
     Axum --> Core
     Adapter --> Core
@@ -261,11 +264,20 @@ sequenceDiagram
     Axum->>Wing: accept(identity)
     Wing-->>Axum: AcceptedSession
     par reader task
-        Axum->>Wing: handle_heartbeat(session, client_time)
-        Axum->>Handler: handle_text(context, text)
+        Axum->>Wing: try_handle_heartbeat_text(session, text)
+        opt application text
+            Axum->>Handler: handle_text(context, text)
+        end
     and writer task
         Session-->>Axum: outbound frame
         Axum-->>Client: WebSocket message
     end
-    Axum->>Wing: unregister(session)
+    Axum->>Wing: unregister_with_cause(session, cause)
 ```
+
+## Warp example
+
+The [Warp routes](../rust-wing-example/examples/warp_gateway/routes.rs) check credentials
+before the upgrade. The [socket loop](../rust-wing-example/examples/warp_gateway/socket.rs)
+uses a single managed task to poll incoming messages, the bounded queue and the close signal.
+It shares core heartbeat processing and session cleanup with Axum. See the [integration guide](./warp.md).

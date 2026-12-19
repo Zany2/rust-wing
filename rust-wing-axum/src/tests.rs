@@ -136,8 +136,8 @@ async fn heartbeat_acknowledgements_are_counted_once() {
 }
 
 // Heartbeat timestamp prefers structured data 心跳时间优先使用结构化数据
-#[test]
-fn heartbeat_time_prefers_data_payload() {
+#[tokio::test]
+async fn heartbeat_time_prefers_data_payload() {
     let message = WsMessage {
         version: 1,
         message_type: MessageType::Heartbeat,
@@ -152,7 +152,23 @@ fn heartbeat_time_prefers_data_payload() {
         data: Some(json!({ "client_time": 42 })),
     };
 
-    assert_eq!(heartbeat_client_time(&message), Some(42));
+    let wing = RustWing::new(RustWingConfig::default());
+    let mut accepted = wing.accept_user("alice").await.unwrap();
+    handle_text_message(
+        AxumMessageContext {
+            wing: wing.clone(),
+            session: accepted.session.clone(),
+        },
+        &NoopAxumMessageHandler,
+        serde_json::to_string(&message).unwrap(),
+    )
+    .await
+    .unwrap();
+    let frame = accepted.outbound.try_recv().unwrap();
+    let ack: WsMessage = serde_json::from_slice(&frame.payload).unwrap();
+    assert_eq!(ack.client_time, Some(1));
+    assert_eq!(ack.data.unwrap()["client_heartbeat_time"], 42);
+    wing.shutdown().await.unwrap();
 }
 
 // Heartbeat messages still receive built-in acknowledgements 心跳消息仍会收到内置确认响应
@@ -388,8 +404,15 @@ async fn send_api_delivers_to_default_user() {
 
     assert_eq!(response.status(), StatusCode::OK);
     let payload = response_json(response).await;
-    assert_eq!(payload["local_sessions"], 1);
-    assert_eq!(payload["remote_failures"], 0);
+    assert_eq!(
+        payload,
+        json!({
+            "delivered": 1,
+            "local_sessions": 1,
+            "remote_nodes": 0,
+            "remote_failures": 0
+        })
+    );
     let frame = accepted.outbound.recv().await.unwrap();
     assert_eq!(frame.payload, b"hello");
 }

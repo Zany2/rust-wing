@@ -28,6 +28,9 @@ const REDIS_ROUTE_BATCH_SIZE: usize = 256;
 const REDIS_SUBSCRIBER_RECONNECT_BASE_MS: u64 = 100;
 // Maximum Redis subscriber reconnect delay in milliseconds Redis 订阅重连最大退避毫秒数
 const REDIS_SUBSCRIBER_RECONNECT_MAX_MS: u64 = 5_000;
+// Detect silent network loss and Sentinel promotion even when the old socket stays open 即使旧连接未断开也能探测网络中断与主从切换
+const REDIS_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+const REDIS_SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
 // Refresh a lease only while the expected instance still owns it 仅在预期实例仍持有时刷新租约
 const REDIS_COMPARE_AND_EXPIRE_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end";
 // Delete a lease only while the expected instance still owns it 仅在预期实例仍持有时删除租约
@@ -341,9 +344,20 @@ struct SentinelRedisConnectionInner {
     // Resolver used to discover the current master 用于发现当前主节点的解析器
     resolver: Mutex<SentinelClient>,
     // Cached current-master connection 缓存的当前主节点连接
-    connection: RwLock<MultiplexedConnection>,
+    connection: RwLock<SentinelMaster>,
     // Selected Redis database number 选定的 Redis 数据库编号
     database: i64,
+}
+
+struct SentinelMaster {
+    address: redis::ConnectionAddr,
+    connection: MultiplexedConnection,
+    checked_at: std::time::Instant,
+}
+
+struct RedisSubscription {
+    address: redis::ConnectionAddr,
+    pubsub: PubSub,
 }
 
 // Pub/Sub connection source selected from the configured deployment 根据部署选择的 Pub/Sub 连接源
@@ -425,24 +439,55 @@ impl SentinelRedisConnection {
     // Discover and connect to the current Sentinel master 发现并连接当前 Sentinel 主节点
     async fn connect(config: &RedisSentinelConfig, action: &str) -> Result<Self> {
         let mut resolver = build_sentinel_client(config)?;
-        let connection = resolver
-            .get_async_connection()
+        let client = resolver
+            .async_get_client()
+            .await
+            .map_err(|error| redis_error(action, error))?;
+        let connection = client
+            .get_multiplexed_async_connection()
             .await
             .map_err(|error| redis_error(action, error))?;
         Ok(Self {
             inner: Arc::new(SentinelRedisConnectionInner {
                 resolver: Mutex::new(resolver),
-                connection: RwLock::new(connection),
+                connection: RwLock::new(SentinelMaster {
+                    address: client.get_connection_info().addr().clone(),
+                    connection,
+                    checked_at: std::time::Instant::now(),
+                }),
                 database: config.redis_database,
             }),
         })
     }
 
-    // Resolve the latest master and replace the cached connection 解析最新主节点并替换缓存连接
-    async fn refresh(&self) -> redis::RedisResult<MultiplexedConnection> {
+    // Reads and PUBLISH may still succeed on a demoted master 旧主降级后读取和发布仍可能成功，定期重新发现主节点
+    async fn current(&self, force: bool) -> redis::RedisResult<MultiplexedConnection> {
+        if !force {
+            let cached = self.inner.connection.read().await;
+            if cached.checked_at.elapsed() < REDIS_HEALTH_INTERVAL {
+                return Ok(cached.connection.clone());
+            }
+        }
         let mut resolver = self.inner.resolver.lock().await;
-        let connection = resolver.get_async_connection().await?;
-        *self.inner.connection.write().await = connection.clone();
+        if !force {
+            let cached = self.inner.connection.read().await;
+            if cached.checked_at.elapsed() < REDIS_HEALTH_INTERVAL {
+                return Ok(cached.connection.clone());
+            }
+        }
+        let client = resolver.async_get_client().await?;
+        let address = client.get_connection_info().addr().clone();
+        if !force && self.inner.connection.read().await.address == address {
+            let mut cached = self.inner.connection.write().await;
+            cached.checked_at = std::time::Instant::now();
+            return Ok(cached.connection.clone());
+        }
+        let connection = client.get_multiplexed_async_connection().await?;
+        *self.inner.connection.write().await = SentinelMaster {
+            address,
+            connection: connection.clone(),
+            checked_at: std::time::Instant::now(),
+        };
         Ok(connection)
     }
 }
@@ -453,12 +498,17 @@ impl ConnectionLike for SentinelRedisConnection {
         cmd: &'a redis::Cmd,
     ) -> redis::RedisFuture<'a, redis::Value> {
         Box::pin(async move {
-            let mut connection = self.inner.connection.read().await.clone();
-            match connection.req_packed_command(cmd).await {
+            let mut connection = self.current(false).await?;
+            // Raw RESP replies can carry READONLY as a value 原始 RESP 回复可能以值的形式携带只读错误
+            match connection
+                .req_packed_command(cmd)
+                .await
+                .and_then(redis::Value::extract_error)
+            {
                 Ok(value) => Ok(value),
                 Err(error) if redis_error_requires_master_refresh(&error) => {
                     let retry = redis_error_is_readonly(&error);
-                    let mut refreshed = self.refresh().await?;
+                    let mut refreshed = self.current(true).await?;
                     if retry {
                         refreshed.req_packed_command(cmd).await
                     } else {
@@ -477,20 +527,16 @@ impl ConnectionLike for SentinelRedisConnection {
         count: usize,
     ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
         Box::pin(async move {
-            let mut connection = self.inner.connection.read().await.clone();
+            let mut connection = self.current(false).await?;
             match connection
                 .req_packed_commands(pipeline, offset, count)
                 .await
             {
                 Ok(values) => Ok(values),
                 Err(error) if redis_error_requires_master_refresh(&error) => {
-                    let retry = redis_error_is_readonly(&error);
-                    let mut refreshed = self.refresh().await?;
-                    if retry {
-                        refreshed.req_packed_commands(pipeline, offset, count).await
-                    } else {
-                        Err(error)
-                    }
+                    // A pipeline may have already executed a prefix 流水线可能已执行部分命令，不重放整批
+                    self.current(true).await?;
+                    Err(error)
                 }
                 Err(error) => Err(error),
             }
@@ -1000,6 +1046,48 @@ impl PresenceStoreAdapter for RedisPresenceAdapter {
         self.collect_session_routes(None).await
     }
 
+    // Read each batch with its lease, never extending the route TTL 每批同时读取租约，核对期间不延长路由有效期
+    async fn live_session_ids_for_instance(
+        &self,
+        node: &NodeId,
+        instance_id: &str,
+        candidates: &HashSet<SessionId>,
+    ) -> Result<HashSet<SessionId>> {
+        let mut connection = self.connection.clone();
+        let lease = self.key_for_node_lease(node);
+        let mut live = HashSet::new();
+        let ids = candidates.iter().collect::<Vec<_>>();
+        for batch in ids.chunks(REDIS_ROUTE_BATCH_SIZE) {
+            let keys = batch
+                .iter()
+                .map(|id| self.key_for_session(id))
+                .collect::<Vec<_>>();
+            let values: Vec<Option<Vec<u8>>> = redis::cmd("MGET")
+                .arg(&lease)
+                .arg(keys)
+                .query_async(&mut connection)
+                .await
+                .map_err(|error| redis_error("verify redis session ownership", error))?;
+            let mut values = values.into_iter();
+            if values.next().flatten().as_deref() != Some(instance_id.as_bytes()) {
+                return Err(RustWingError::Cluster(
+                    "node lease is not owned by this instance".into(),
+                ));
+            }
+            for (id, value) in batch.iter().zip(values) {
+                let Some(value) = value else { continue };
+                let stored: StoredRedisRoute = serde_json::from_slice(&value)?;
+                if stored.instance_id == instance_id
+                    && &stored.route.node_id == node
+                    && &stored.route.session_id == *id
+                {
+                    live.insert(stored.route.session_id);
+                }
+            }
+        }
+        Ok(live)
+    }
+
     // Broadcast only retains distinct node-instance candidates 广播查询仅保留去重的节点实例候选
     async fn broadcast_nodes(
         &self,
@@ -1237,10 +1325,11 @@ impl RedisNodeSubscriberAdapter {
         mut stop_rx: watch::Receiver<bool>,
         status: NodeSubscriberState,
         stats: NodeSubscriberStats,
-        mut initial_pubsub: Option<PubSub>,
+        mut initial_pubsub: Option<RedisSubscription>,
     ) -> Result<()> {
         let channel = self.channel_for_node(&node_id);
         let mut reconnect_attempt = 0_u32;
+        let mut disconnected_at: Option<std::time::Instant> = None;
         loop {
             if subscriber_stop_requested(&stop_rx) {
                 status.send(NodeSubscriberStatus::Stopped);
@@ -1249,15 +1338,25 @@ impl RedisNodeSubscriberAdapter {
 
             let pubsub = match initial_pubsub.take() {
                 Some(pubsub) => Ok(pubsub),
-                None => {
-                    self.subscribe_node_channel(&channel, reconnect_attempt.saturating_add(1))
-                        .await
-                }
+                None => tokio::select! {
+                    result = self.subscribe_node_channel(&channel, reconnect_attempt.saturating_add(1)) => result,
+                    _ = stop_rx.changed() => {
+                        status.send(NodeSubscriberStatus::Stopped);
+                        break;
+                    }
+                },
             };
             let result = match pubsub {
                 Ok(pubsub) => {
                     status.send(NodeSubscriberStatus::Running);
-                    Self::consume_node_channel(pubsub, &wing, &mut stop_rx, &stats).await
+                    if let Some(started) = disconnected_at.take() {
+                        tracing::info!(event = "redis_subscriber_recovered", node_id = %node_id,
+                            attempts = reconnect_attempt, recovery_ms = started.elapsed().as_secs_f64() * 1000.0,
+                            "redis subscriber recovered");
+                    }
+                    reconnect_attempt = 0;
+                    self.consume_node_channel(pubsub, &wing, &mut stop_rx, &stats)
+                        .await
                 }
                 Err(error) => Err(error),
             };
@@ -1267,6 +1366,7 @@ impl RedisNodeSubscriberAdapter {
                 break;
             }
             stats.record_reconnect();
+            disconnected_at.get_or_insert_with(std::time::Instant::now);
             status.send(NodeSubscriberStatus::Reconnecting);
             if result.is_err() {
                 stats.record_consume_failed();
@@ -1288,30 +1388,62 @@ impl RedisNodeSubscriberAdapter {
         &self,
         channel: &str,
         reconnect_attempt: u32,
-    ) -> Result<PubSub> {
-        let client = self.source.client_for_attempt(reconnect_attempt).await?;
-        let mut pubsub = client
-            .get_async_pubsub()
-            .await
-            .map_err(|error| redis_error("connect redis subscriber", error))?;
-        // Subscribe before reading so setup messages are handled by the client 先订阅再读取，让客户端处理订阅确认消息
-        pubsub
-            .subscribe(&channel)
-            .await
-            .map_err(|error| redis_error("subscribe redis node channel", error))?;
-        Ok(pubsub)
+    ) -> Result<RedisSubscription> {
+        tokio::time::timeout(REDIS_SUBSCRIPTION_TIMEOUT, async {
+            let client = self.source.client_for_attempt(reconnect_attempt).await?;
+            let mut pubsub = client
+                .get_async_pubsub()
+                .await
+                .map_err(|error| redis_error("connect redis subscriber", error))?;
+            // Subscribe before reading so setup messages are handled by the client 先订阅再读取，让客户端处理订阅确认消息
+            pubsub
+                .subscribe(&channel)
+                .await
+                .map_err(|error| redis_error("subscribe redis node channel", error))?;
+            Ok(RedisSubscription {
+                address: client.get_connection_info().addr().clone(),
+                pubsub,
+            })
+        })
+        .await
+        .map_err(|_| RustWingError::Timeout("redis subscription"))?
     }
 
     // Consume one established Redis Pub/Sub connection 消费一个已经建立的 Redis Pub/Sub 连接
     async fn consume_node_channel(
-        mut pubsub: PubSub,
+        &self,
+        subscription: RedisSubscription,
         wing: &RustWing,
         stop_rx: &mut watch::Receiver<bool>,
         stats: &NodeSubscriberStats,
     ) -> Result<()> {
-        let mut messages = pubsub.on_message();
+        let (mut sink, mut messages) = subscription.pubsub.split();
+        // Keep probes independent of message traffic and the lifetime of each select 保持探测周期独立于消息流量和每次轮询
+        let monitor = async {
+            loop {
+                tokio::time::sleep(REDIS_HEALTH_INTERVAL).await;
+                tokio::time::timeout(REDIS_HEALTH_INTERVAL, async {
+                    sink.ping::<redis::Value>()
+                        .await
+                        .map_err(|error| redis_error("ping redis subscriber", error))?;
+                    if matches!(self.source, RedisSubscriberSource::Sentinel(_)) {
+                        let client = self.source.client_for_attempt(1).await?;
+                        if client.get_connection_info().addr() != &subscription.address {
+                            return Err(RustWingError::Cluster(
+                                "redis subscriber master changed".into(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| RustWingError::Timeout("redis subscriber probe"))??;
+            }
+        };
+        tokio::pin!(monitor);
         loop {
             tokio::select! {
+                result = &mut monitor => return result,
                 message = messages.next() => {
                     let Some(message) = message else {
                         return Err(RustWingError::Cluster("redis node subscription ended".into()));
@@ -1487,7 +1619,7 @@ fn build_sentinel_client(config: &RedisSentinelConfig) -> Result<SentinelClient>
 
 // Check whether Sentinel should resolve a fresh master 检查 Sentinel 是否需要重新解析主节点
 fn redis_error_requires_master_refresh(error: &redis::RedisError) -> bool {
-    error.is_connection_dropped() || redis_error_is_readonly(error)
+    error.is_io_error() || error.is_connection_dropped() || redis_error_is_readonly(error)
 }
 
 // Check whether Redis rejected a write because the connection points to a replica 检查 Redis 是否因连接指向副本而拒绝写入

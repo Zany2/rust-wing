@@ -68,6 +68,8 @@ pub(super) struct RuntimeState {
     node_lease_valid_until: RwLock<Option<Instant>>,
     // Unmanaged core runtimes have no subscriber dependency 未托管的核心运行时不依赖订阅器
     node_subscriber_ready: AtomicBool,
+    // A reconnect can miss a remote replacement even when the lease stayed healthy 订阅重连期间即使租约健康也可能漏收跨节点替换
+    pub(super) reconcile_routes: AtomicBool,
     maintenance_enabled: bool,
     maintenance_running: AtomicBool,
     last_error: RwLock<Option<String>>,
@@ -80,6 +82,7 @@ impl RuntimeState {
             cluster_enabled,
             node_lease_valid_until: RwLock::new(None),
             node_subscriber_ready: AtomicBool::new(true),
+            reconcile_routes: AtomicBool::new(false),
             maintenance_enabled,
             maintenance_running: AtomicBool::new(false),
             last_error: RwLock::new(None),
@@ -170,7 +173,7 @@ impl RuntimeState {
         }
     }
 
-    fn node_lease_healthy(&self) -> bool {
+    pub(super) fn node_lease_healthy(&self) -> bool {
         !self.cluster_enabled
             || self
                 .node_lease_valid_until
@@ -204,10 +207,11 @@ impl RustWing {
     }
     // Link adapter subscription readiness to admission across all manager clones 将适配器订阅就绪状态关联到所有管理器句柄的接入检查
     pub fn set_node_subscriber_ready(&self, ready: bool) {
-        self.inner
-            .runtime
-            .node_subscriber_ready
-            .store(ready, Ordering::Release);
+        let runtime = &self.inner.runtime;
+        let previous = runtime.node_subscriber_ready.swap(ready, Ordering::AcqRel);
+        if ready && !previous {
+            runtime.reconcile_routes.store(true, Ordering::Release);
+        }
     }
 
     // Return the current core runtime lifecycle status 返回当前核心运行时生命周期状态

@@ -1934,9 +1934,12 @@ async fn cluster_status_omits_expired_routes() {
     .await
     .unwrap();
 
-    let _accepted = wing.accept_user("alice").await.unwrap();
+    let accepted = wing.accept_user("alice").await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
+    assert!(wing.list_all_cluster_routes().await.unwrap().is_empty());
+    wing.touch(&accepted.session).await.unwrap();
+    assert!(accepted.session.is_closed());
     assert!(wing.list_all_cluster_routes().await.unwrap().is_empty());
 }
 
@@ -4402,6 +4405,392 @@ async fn broadcast_uses_node_lookup_without_loading_route_lists() {
     assert_eq!(report.remote_nodes, 2);
     assert_eq!(local.outbound.recv().await.unwrap().payload, b"all");
     assert_eq!(published.lock().unwrap().len(), 3);
+    wing.shutdown().await.unwrap();
+}
+
+// Neither local delivery nor broadcast can evict a session during admission 接入完成前本地投递和广播均不能挤掉会话
+#[tokio::test]
+async fn pending_admission_skips_delivery_until_connected() {
+    for after_claim in [false, true] {
+        let presence = SharedPresenceStore::default();
+        presence.block_claim.store(!after_claim, Ordering::Release);
+        presence
+            .block_after_claim
+            .store(after_claim, Ordering::Release);
+        let wing = RustWing::with_cluster_checked(
+            RustWingConfig::default()
+                .with_cluster_enabled(true)
+                .with_write_queue_capacity(1)
+                .with_maintenance_enabled(false),
+            Some(Cluster::new(
+                presence.clone(),
+                RecordingPublisher::default(),
+            )),
+        )
+        .await
+        .unwrap();
+        let mut events = wing.subscribe_session_events();
+        let w = wing.clone();
+        let accepting = tokio::spawn(async move { w.accept_user("alice").await });
+        tokio::time::timeout(Duration::from_secs(1), presence.claim_started.notified())
+            .await
+            .unwrap();
+        let id = wing.list_sessions().unwrap().pop().unwrap().id;
+        let frame = OutboundFrame::text("hello");
+        assert_eq!(
+            wing.broadcast_all(frame.clone())
+                .await
+                .unwrap()
+                .local_sessions,
+            0
+        );
+        assert_eq!(
+            wing.send_to_user("alice", frame.clone())
+                .await
+                .unwrap()
+                .local_sessions,
+            0
+        );
+        assert_eq!(
+            wing.send_to_session(&id, frame.clone())
+                .await
+                .unwrap()
+                .local_sessions,
+            0
+        );
+        assert_eq!(wing.broadcast_local(frame.clone()).unwrap(), 0);
+        assert!(
+            wing.get_session(&id)
+                .unwrap()
+                .unwrap()
+                .enqueue(frame.clone())
+                .is_err()
+        );
+        assert!(events.try_recv().is_err());
+        presence.claim_release.notify_one();
+        let mut accepted = accepting.await.unwrap().unwrap();
+        assert!(!accepted.session.is_closed());
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Connected { session }) if session.id == id)
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            wing.broadcast_all(frame.clone())
+                .await
+                .unwrap()
+                .local_sessions,
+            1
+        );
+        assert_eq!(accepted.outbound.try_recv().unwrap(), frame);
+        wing.shutdown().await.unwrap();
+        assert!(presence.inner.list_all_routes().await.unwrap().is_empty());
+    }
+}
+
+// A synchronous close can win before the route is written 同步关闭可先于路由写入完成
+#[tokio::test]
+async fn pending_admission_closed_during_claim_rolls_back() {
+    let presence = SharedPresenceStore::default();
+    presence.block_claim.store(true, Ordering::Release);
+    let wing = RustWing::with_cluster_checked(
+        RustWingConfig::default().with_cluster_enabled(true),
+        Some(Cluster::new(
+            presence.clone(),
+            RecordingPublisher::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    let mut events = wing.subscribe_session_events();
+    let w = wing.clone();
+    let accepting = tokio::spawn(async move { w.accept_user("alice").await });
+    tokio::time::timeout(Duration::from_secs(1), presence.claim_started.notified())
+        .await
+        .unwrap();
+    let id = wing.list_sessions().unwrap().pop().unwrap().id;
+    let close = ClusterEnvelope::new_for_session(id, OutboundFrame::close("cancel"));
+    assert_eq!(wing.handle_cluster_envelope(close).unwrap(), 1);
+    wing.retry_presence_cleanup().await.unwrap();
+    assert_eq!(presence.remove_calls.load(Ordering::Acquire), 0);
+    presence.claim_release.notify_one();
+    assert!(matches!(
+        accepting.await.unwrap(),
+        Err(RustWingError::SessionClosed)
+    ));
+    assert!(events.try_recv().is_err());
+    assert_eq!(wing.connection_count().unwrap(), 0);
+    assert!(wing.list_all_cluster_routes().await.unwrap().is_empty());
+    wing.shutdown().await.unwrap();
+}
+
+// Reject invalid disconnects before local or distributed side effects 无效断开请求不得修改本地会话或集群路由
+#[tokio::test]
+async fn invalid_disconnect_reasons_preserve_all_targets() {
+    let presence = SharedPresenceStore::default();
+    let publisher = RecordingPublisher::default();
+    let published = publisher.published.clone();
+    let config = RustWingConfig::default().with_cluster_enabled(true);
+    let a = RustWing::with_cluster_checked(
+        config.clone().with_node_id("a"),
+        Some(Cluster::new(presence.clone(), publisher)),
+    )
+    .await
+    .unwrap();
+    let b = RustWing::with_cluster_checked(
+        config.with_node_id("b"),
+        Some(Cluster::new(
+            presence.clone(),
+            RecordingPublisher::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    let local = a.accept_client("alice", "phone").await.unwrap();
+    let remote = b.accept_client("alice", "pc").await.unwrap();
+    let id = remote.session.id();
+    for reason in [vec![0xff], vec![b'x'; 124], "好".repeat(42).into_bytes()] {
+        for result in [
+            a.disconnect_session(id, reason.clone()).await,
+            a.disconnect_user("alice", reason.clone()).await,
+            a.disconnect_client("alice", Some("phone"), reason.clone())
+                .await,
+            a.disconnect_all_in("default", reason.clone()).await,
+            a.disconnect_all(reason).await,
+        ] {
+            assert!(matches!(result, Err(RustWingError::InvalidFrame(_))));
+        }
+    }
+    assert!(published.lock().unwrap().is_empty());
+    assert_eq!(a.list_all_cluster_routes().await.unwrap().len(), 2);
+    assert!(!local.session.is_closed() && !remote.session.is_closed());
+    assert_eq!(
+        a.disconnect_session(id, "好".repeat(41))
+            .await
+            .unwrap()
+            .remote_nodes,
+        1
+    );
+    let envelope = published.lock().unwrap().pop().unwrap().1;
+    assert_eq!(b.handle_cluster_envelope_async(envelope).await.unwrap(), 1);
+    assert!(remote.session.is_closed());
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+// A replacement must fit the same small frame budget as local closes 替换通知也须满足小帧预算
+#[tokio::test]
+async fn replacement_respects_small_message_limit() {
+    for remote_limit in [16, 8] {
+        let presence = SharedPresenceStore::default();
+        let publisher = RecordingPublisher::default();
+        let published = publisher.published.clone();
+        let mut config = RustWingConfig::default().with_cluster_enabled(true);
+        config.limits.max_message_bytes = 16;
+        let a = RustWing::with_cluster_checked(
+            config.clone().with_node_id("a"),
+            Some(Cluster::new(presence.clone(), publisher)),
+        )
+        .await
+        .unwrap();
+        // The remote node may have a smaller budget than the sender 远端节点的预算可能更小
+        config.limits.max_message_bytes = remote_limit;
+        let b = RustWing::with_cluster_checked(
+            config.with_node_id("b"),
+            Some(Cluster::new(presence, RecordingPublisher::default())),
+        )
+        .await
+        .unwrap();
+        let mut old = b.accept_user("alice").await.unwrap();
+        assert!(matches!(
+            a.disconnect_user("alice", "x".repeat(17)).await,
+            Err(RustWingError::MessageTooLarge { limit: 16 })
+        ));
+        let new = a.accept_user("alice").await.unwrap();
+        let envelope = published.lock().unwrap().pop().unwrap().1;
+        assert_eq!(envelope.disconnect_cause, Some(DisconnectCause::Replaced));
+        assert_eq!(b.handle_cluster_envelope_async(envelope).await.unwrap(), 1);
+        assert!(old.session.is_closed() && !new.session.is_closed());
+        assert_eq!(
+            old.outbound.try_recv().unwrap(),
+            OutboundFrame::close(&DisconnectCause::Replaced.close_reason()[..remote_limit])
+        );
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+}
+
+// Suspend a batch on its first removal, then revive the other candidate 首次删除挂起期间恢复另一候选会话
+#[tokio::test]
+async fn manual_reap_rechecks_activity_after_cleanup_wait() {
+    let presence = SharedPresenceStore::default();
+    let ms = Duration::from_millis;
+    let wing = RustWing::with_cluster_checked(
+        RustWingConfig::default()
+            .with_cluster_enabled(true)
+            .with_maintenance_enabled(false)
+            .with_heartbeat_interval(ms(10))
+            .with_heartbeat_timeout(ms(250)),
+        Some(Cluster::new(
+            presence.clone(),
+            RecordingPublisher::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    let a = wing.accept_user("alice").await.unwrap();
+    let b = wing.accept_user("bob").await.unwrap();
+    tokio::time::sleep(ms(270)).await;
+    presence.remove_failures.store(1, Ordering::Release);
+    let reap = wing.reap_inactive_sessions();
+    tokio::pin!(reap);
+    tokio::select! {
+        biased;
+        _ = &mut reap => panic!("first cleanup should be retrying"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(presence.remove_calls.load(Ordering::Acquire), 1);
+    let other = if a.session.is_closed() { b } else { a };
+    wing.touch(&other.session).await.unwrap();
+    assert_eq!(reap.await.unwrap(), 1);
+    assert!(!other.session.is_closed());
+    assert_eq!(wing.list_all_cluster_routes().await.unwrap().len(), 1);
+    wing.shutdown().await.unwrap();
+}
+
+// Concurrent reapers only count the sessions they actually remove 并发回收只统计各自实际移除的会话
+#[tokio::test]
+async fn concurrent_reapers_count_each_session_once() {
+    let presence = SharedPresenceStore::default();
+    let ms = Duration::from_millis;
+    let wing = RustWing::with_cluster_checked(
+        RustWingConfig::default()
+            .with_cluster_enabled(true)
+            .with_maintenance_enabled(false)
+            .with_heartbeat_interval(ms(5))
+            .with_heartbeat_timeout(ms(10)),
+        Some(Cluster::new(
+            presence.clone(),
+            RecordingPublisher::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    let a = wing.accept_user("alice").await.unwrap();
+    let b = wing.accept_user("bob").await.unwrap();
+    tokio::time::sleep(ms(20)).await;
+    presence.remove_failures.store(1, Ordering::Release);
+    let (first, second) =
+        tokio::join!(wing.reap_inactive_sessions(), wing.reap_inactive_sessions());
+    assert_eq!(first.unwrap() + second.unwrap(), 2);
+    assert!(a.session.is_closed() && b.session.is_closed());
+    assert!(wing.list_all_cluster_routes().await.unwrap().is_empty());
+    wing.shutdown().await.unwrap();
+}
+
+// Unrepresentable deadlines must fail without poisoning shared state 时间越界应返回错误且不污染共享状态
+#[tokio::test]
+async fn oversized_deadlines_preserve_runtime_and_routes() {
+    let config = RustWingConfig::default()
+        .with_cluster_enabled(true)
+        .with_cluster_route_ttl(Duration::MAX);
+    assert!(matches!(
+        config.validate(),
+        Err(RustWingError::InvalidConfig(_))
+    ));
+    let wing = RustWing::new(RustWingConfig::default());
+    assert!(matches!(
+        wing.shutdown_with_timeout(Duration::MAX).await,
+        Err(RustWingError::InvalidConfig(_))
+    ));
+    assert!(wing.is_ready());
+    wing.shutdown().await.unwrap();
+    let store = MemoryPresenceStore::new();
+    assert!(matches!(
+        store
+            .register_node(&NodeId::from("node"), "owner", Duration::MAX)
+            .await,
+        Err(RustWingError::InvalidConfig(_))
+    ));
+    register_test_node(&store, "node").await;
+    let route = Route {
+        node_id: "node".into(),
+        connection_type: "default".into(),
+        user_id: "alice".into(),
+        session_id: "one".into(),
+        client_id: None,
+    };
+    store
+        .register(route.clone(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mut other = route.clone();
+    other.session_id = "two".into();
+    assert!(store.register(other.clone(), Duration::MAX).await.is_err());
+    assert!(
+        store
+            .claim(other, ConnectionPolicy::UniqueUser, Duration::MAX)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .touch(
+                &route.connection_type,
+                &route.user_id,
+                &route.session_id,
+                Duration::MAX
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(store.list_all_routes().await.unwrap(), vec![route]);
+}
+
+// A timely Pong must refresh the existing route before expiry 及时回应探测须能在路由失效前续期
+#[tokio::test]
+async fn clustered_probe_precedes_route_expiry() {
+    let ms = Duration::from_millis;
+    let config = RustWingConfig::default()
+        .with_cluster_enabled(true)
+        .with_heartbeat_interval(ms(100))
+        .with_heartbeat_timeout(ms(500))
+        .with_maintenance_interval(ms(15))
+        .with_maintenance_probe_timeout(ms(50))
+        .with_cluster_route_ttl(ms(500));
+    let wing = RustWing::with_cluster_checked(
+        config,
+        Some(Cluster::new(
+            MemoryPresenceStore::new(),
+            RecordingPublisher::default(),
+        )),
+    )
+    .await
+    .unwrap();
+    let mut peer = wing.accept_user("idle").await.unwrap();
+    let silent = wing.accept_user("silent").await.unwrap();
+    let ping = tokio::time::timeout(ms(1500), peer.outbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ping.kind, FrameKind::Ping);
+    wing.touch(&peer.session).await.unwrap();
+    assert!(!peer.session.is_closed());
+    tokio::time::sleep(ms(90)).await;
+    assert!(!silent.session.is_closed());
+    assert_eq!(wing.list_all_cluster_routes().await.unwrap().len(), 2);
+    // Keep answering beyond the initial TTL while the silent peer times out 持续响应至初始路由到期后，静默会话应被回收
+    tokio::time::timeout(ms(1500), async {
+        while !silent.session.is_closed() {
+            assert_eq!(peer.outbound.recv().await.unwrap().kind, FrameKind::Ping);
+            wing.touch(&peer.session).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!peer.session.is_closed());
+    let routes = wing.list_all_cluster_routes().await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(&routes[0].session_id, peer.session.id());
     wing.shutdown().await.unwrap();
 }
 

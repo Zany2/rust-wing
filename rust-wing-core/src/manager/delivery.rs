@@ -22,7 +22,7 @@ const LOCAL_CLEANUP_CONCURRENCY: usize = 16;
 
 impl RustWing {
     // Reject oversized payloads before cloning, routing, or changing any session 在复制、路由或变更会话前拒绝超大负载
-    fn validate_frame(&self, frame: &OutboundFrame) -> Result<()> {
+    pub(super) fn validate_frame(&self, frame: &OutboundFrame) -> Result<()> {
         let limit = self.config().limits.effective_message_bytes();
         if frame.payload.len() > limit {
             return Err(RustWingError::MessageTooLarge { limit });
@@ -184,6 +184,78 @@ impl RustWing {
         })
     }
 
+    // Resolve each local user once without publishing to the cluster 按用户去重后投递至本地会话，不发布集群消息
+    pub async fn send_to_local_users_in(
+        &self,
+        connection_type: impl Into<ConnectionType>,
+        users: impl IntoIterator<Item = impl Into<UserId>>,
+        frame: OutboundFrame,
+    ) -> Result<DeliveryReport> {
+        self.validate_frame(&frame)?;
+        let connection_type = connection_type.into();
+        let users: HashSet<UserId> = users.into_iter().map(Into::into).collect();
+        let sessions = users
+            .into_iter()
+            .flat_map(|user| self.sessions_for_user(&connection_type, &user))
+            .filter(|session| session.was_admitted() && !session.is_closed())
+            .collect();
+        self.deliver_local_group(sessions, frame).await
+    }
+
+    // Ignore duplicate, missing and out-of-scope local session ids 忽略重复、不存在和其他连接体系的会话标识
+    pub async fn send_to_local_sessions_in(
+        &self,
+        connection_type: impl Into<ConnectionType>,
+        sessions: &[SessionId],
+        frame: OutboundFrame,
+    ) -> Result<DeliveryReport> {
+        self.validate_frame(&frame)?;
+        let connection_type = connection_type.into();
+        let ids = sessions.iter().cloned().collect();
+        let sessions = self.local_targets(&connection_type, ids);
+        self.deliver_local_group(sessions, frame).await
+    }
+
+    // Resolve membership snapshots after releasing the room lock 在释放房间锁后解析成员快照
+    pub(super) fn local_targets(
+        &self,
+        connection_type: &ConnectionType,
+        ids: HashSet<SessionId>,
+    ) -> Vec<Session> {
+        ids.into_iter()
+            .filter_map(|id| {
+                self.inner
+                    .registry
+                    .by_session
+                    .get(&id)
+                    .map(|entry| entry.value().clone())
+            })
+            .filter(|session| {
+                session.connection_type() == connection_type
+                    && session.was_admitted()
+                    && !session.is_closed()
+            })
+            .collect()
+    }
+
+    // Use ordinary queue cleanup and route Close through session removal 复用队列清理逻辑，关闭帧走会话注销流程
+    pub(super) async fn deliver_local_group(
+        &self,
+        sessions: Vec<Session>,
+        frame: OutboundFrame,
+    ) -> Result<DeliveryReport> {
+        let local_sessions = if frame.kind == FrameKind::Close {
+            self.unregister_local_sessions_with_cause(sessions, close_frame_cause(&frame, None))
+                .await?
+        } else {
+            self.enqueue_local_sessions_async(sessions, frame).await
+        };
+        Ok(DeliveryReport {
+            local_sessions,
+            ..DeliveryReport::default()
+        })
+    }
+
     // Send a frame to every local session of one user 向某个用户的全部本地会话发送一帧
     pub fn send_local(
         &self,
@@ -239,6 +311,9 @@ impl RustWing {
             return Ok(());
         }
 
+        if !session.was_admitted() {
+            return Err(RustWingError::SessionClosed);
+        }
         if let Err(error) = session.enqueue(frame) {
             let cause = enqueue_failure_cause(&error);
             self.remove_local_session_with_cause(session, cause);
@@ -256,6 +331,9 @@ impl RustWing {
             return Ok(());
         }
 
+        if !session.was_admitted() {
+            return Err(RustWingError::SessionClosed);
+        }
         if let Err(error) = session.enqueue(frame) {
             let cause = enqueue_failure_cause(&error);
             self.unregister_with_cause(session, cause).await?;
@@ -274,6 +352,9 @@ impl RustWing {
         let mut failed = Vec::new();
         // Finish all local enqueues before waiting for any backend cleanup 等待任何后端清理前先完成全部本地入队
         for session in sessions {
+            if !session.was_admitted() {
+                continue;
+            }
             match session.enqueue(frame.clone()) {
                 Ok(()) => {
                     sent += 1;
@@ -361,24 +442,44 @@ impl RustWing {
 
     // Deliver a received cluster envelope locally and await complete session cleanup 在本地投递集群信封并等待会话完整清理
     pub async fn handle_cluster_envelope_async(&self, envelope: ClusterEnvelope) -> Result<usize> {
-        let disconnect_cause = envelope.disconnect_cause.clone();
-        let target = envelope.target.clone();
-        let frame = envelope.into_frame();
+        let frame = OutboundFrame {
+            kind: envelope.frame_kind,
+            payload: envelope.payload,
+        };
         self.validate_frame(&frame)?;
+        // Resolve only this node's recipients, never republish 仅选择本节点的接收会话，不转发入站信封
+        let sessions = match &envelope.target {
+            ClusterTarget::Rooms {
+                connection_type,
+                rooms,
+                excluded,
+            } => {
+                self.cluster_room_sessions(connection_type, rooms, excluded.as_ref())
+                    .await?
+            }
+            target => self.sessions_for_cluster_target(target)?,
+        };
         if frame.kind == FrameKind::Close {
-            let cause = close_frame_cause(&frame, disconnect_cause);
-            let sessions = self.sessions_for_cluster_target(&target)?;
+            let cause = close_frame_cause(&frame, envelope.disconnect_cause);
             return self
                 .unregister_local_sessions_with_cause(sessions, cause)
                 .await;
         }
 
-        let sessions = self.sessions_for_cluster_target(&target)?;
         Ok(self.enqueue_local_sessions_async(sessions, frame).await)
     }
 
     // Deliver a received cluster envelope locally 在本地投递收到的集群信封
     pub fn handle_cluster_envelope(&self, envelope: ClusterEnvelope) -> Result<usize> {
+        // Cluster room delivery requires an asynchronous ownership check 集群房间需要异步核对路由归属
+        if matches!(envelope.target, ClusterTarget::Rooms { .. })
+            && self.inner.cluster.is_some()
+            && self.config().cluster.enabled
+        {
+            return Err(RustWingError::Cluster(
+                "use handle_cluster_envelope_async for cluster rooms".into(),
+            ));
+        }
         let disconnect_cause = envelope.disconnect_cause.clone();
         let target = envelope.target.clone();
         let frame = envelope.into_frame();
@@ -412,6 +513,13 @@ impl RustWing {
                 };
                 Ok(usize::from(self.enqueue(&session, frame).is_ok()))
             }
+            ClusterTarget::Rooms { .. } => {
+                let sessions = self.sessions_for_cluster_target(&target)?;
+                Ok(sessions
+                    .iter()
+                    .filter(|session| self.enqueue(session, frame.clone()).is_ok())
+                    .count())
+            }
             ClusterTarget::Broadcast { connection_type } => {
                 self.broadcast_local_by_connection_type(&connection_type, frame)
             }
@@ -440,6 +548,15 @@ impl RustWing {
             }
             ClusterTarget::Session { session_id } => {
                 Ok(self.get_session(session_id)?.into_iter().collect())
+            }
+            ClusterTarget::Rooms {
+                connection_type,
+                rooms,
+                excluded,
+            } => {
+                let ids =
+                    self.room_targets(connection_type, rooms.iter().cloned(), excluded.as_ref());
+                Ok(self.local_targets(connection_type, ids))
             }
             ClusterTarget::Broadcast { connection_type } => Ok(self
                 .inner
@@ -584,7 +701,7 @@ impl RustWing {
     }
 
     // Load distinct broadcast destination nodes 加载去重后的广播目标节点
-    async fn broadcast_nodes(
+    pub(super) async fn broadcast_nodes(
         &self,
         connection_type: Option<&ConnectionType>,
     ) -> Result<Vec<crate::identity::NodeId>> {
@@ -649,7 +766,7 @@ impl RustWing {
         .await
     }
 
-    async fn publish_remote_nodes(
+    pub(super) async fn publish_remote_nodes(
         &self,
         nodes: impl IntoIterator<Item = crate::identity::NodeId> + Send,
         envelope: ClusterEnvelope,

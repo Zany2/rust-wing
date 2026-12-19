@@ -10,10 +10,14 @@ use crate::config::RustWingConfig;
 use crate::error::{Result, RustWingError};
 use crate::identity::{Identity, SessionId, UserId};
 use crate::lifecycle::{DisconnectCause, SessionEvent};
-use crate::protocol::HeartbeatAckData;
+use crate::protocol::{
+    DEFAULT_PROTOCOL_VERSION, HEARTBEAT_EVENT, HeartbeatAckData, HeartbeatData, MessageType,
+    WsMessage, now_millis,
+};
 use crate::session::{AcceptedSession, Session};
 
 mod cleanup;
+mod cluster_room;
 mod delivery;
 mod disconnect;
 mod events;
@@ -21,6 +25,7 @@ mod maintenance;
 mod presence;
 mod query;
 mod registry;
+mod room;
 mod runtime;
 mod stats;
 mod transport;
@@ -28,6 +33,7 @@ mod transport;
 use cleanup::{CleanupCursor, PendingPresenceCleanup};
 use presence::generate_instance_id;
 use registry::Registry;
+pub(crate) use room::RoomIndex;
 use runtime::RuntimeState;
 pub use runtime::{RuntimeHealth, RuntimeStatus};
 use stats::RuntimeStats;
@@ -143,16 +149,16 @@ impl Drop for PendingStartup {
 // Delivery result split by local and remote routing 本地与远程路由拆分后的投递结果
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeliveryReport {
-    // Number of local sessions that accepted the frame 接收帧的本地会话数量
+    /// Local queue accepts for data frames, or sessions removed for Close 数据帧本地入队数或关闭帧注销的会话数
     pub local_sessions: usize,
-    // Number of remote nodes that received a cluster publish 接收集群发布的远端节点数量
+    /// Successful node publishes, without client acknowledgements 远端节点发布成功数，不代表客户端确认
     pub remote_nodes: usize,
-    // Number of remote nodes that failed to publish cluster envelopes 集群信封发布失败的远端节点数量
+    /// Failed node publishes, including timeouts with unknown outcomes 发布失败的节点数，包括结果未知的超时
     pub remote_failures: usize,
 }
 
 impl DeliveryReport {
-    // Total successful delivery targets using legacy counting semantics 使用旧计数语义统计成功投递目标
+    /// Sum of local sessions and remote nodes. Do not use as a client receipt count 本地会话与远端节点数之和，不能用作客户端收件数
     pub fn delivered(&self) -> usize {
         self.local_sessions + self.remote_nodes
     }
@@ -324,18 +330,28 @@ impl RustWing {
             return Err(error);
         }
 
-        if let Err(error) = self.ensure_accepting() {
-            self.rollback_unaccepted_session(&accepted.session, "runtime no longer ready")
+        if let Err(error) = self.confirm_admission(&accepted.session) {
+            self.rollback_unaccepted_session(&accepted.session, "session admission failed")
                 .await;
             pending.disarm();
             return Err(error);
         }
 
         pending.disarm();
-        self.emit_session_event(SessionEvent::Connected {
-            session: accepted.session.snapshot(),
-        });
         Ok(accepted)
+    }
+
+    // Serialize admission and its event with synchronous removal 接入确认及事件发布与同步移除互斥
+    fn confirm_admission(&self, session: &Session) -> Result<()> {
+        let registry = &self.inner.registry;
+        let _guard = registry.mutation_guard(session.connection_type(), session.user_id());
+        self.ensure_accepting()?;
+        let snapshot = session.snapshot();
+        if !registry.by_session.contains_key(session.id()) || !session.try_admit() {
+            return Err(RustWingError::SessionClosed);
+        }
+        self.emit_session_event(SessionEvent::Connected { session: snapshot });
+        Ok(())
     }
 
     // Accept a new user session in the default connection system 接收默认连接体系中的用户会话
@@ -360,7 +376,11 @@ impl RustWing {
 
     // Bound the whole shutdown; incomplete cleanup stays retryable in Stopping 限制整个关闭流程；未完成的清理保留在 Stopping 状态以供重试
     pub async fn shutdown_with_timeout(&self, timeout: Duration) -> Result<usize> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| {
+                RustWingError::InvalidConfig("shutdown timeout exceeds clock range".into())
+            })?;
         let _shutdown_guard = tokio::time::timeout_at(deadline, self.inner.shutdown_lock.lock())
             .await
             .map_err(|_| RustWingError::Timeout("runtime shutdown"))?;
@@ -538,7 +558,10 @@ impl RustWing {
             return false;
         };
         self.close_removed_session(&removed, cause);
-        self.spawn_presence_cleanup(removed);
+        // Pending admission owns rollback after the in-flight claim finishes 待接入会话由接入流程在仲裁结束后回滚
+        if removed.was_admitted() {
+            self.spawn_presence_cleanup(removed);
+        }
         true
     }
 
@@ -578,6 +601,9 @@ impl RustWing {
             self.inner.stats.record_queue_full_disconnect();
         }
         session.close(cause.close_reason());
+        if !session.was_admitted() {
+            return;
+        }
         self.emit_session_event(SessionEvent::Disconnected {
             session: session.snapshot(),
             cause,
@@ -727,6 +753,42 @@ impl RustWing {
         session.mark_active();
         self.touch_presence(session).await?;
         Ok(())
+    }
+
+    /// Call after Session::check_inbound. Returns false for application text 入站限额检查后调用，业务文本返回 false
+    pub async fn try_handle_heartbeat_text(&self, session: &Session, text: &str) -> Result<bool> {
+        let Ok(mut message) = serde_json::from_str::<WsMessage>(text) else {
+            return Ok(false);
+        };
+        if message.message_type != MessageType::Heartbeat
+            && message.event.as_deref() != Some(HEARTBEAT_EVENT)
+        {
+            return Ok(false);
+        }
+        if message.version != DEFAULT_PROTOCOL_VERSION {
+            return Err(RustWingError::UnsupportedProtocolVersion(message.version));
+        }
+        let client_time = message
+            .data
+            .take()
+            .and_then(|data| serde_json::from_value::<HeartbeatData>(data).ok())
+            .and_then(|data| data.client_time)
+            .or(message.client_time);
+        let ack = self.handle_heartbeat(session, client_time).await?;
+        // Refresh may have fenced a displaced session 续期可能已关闭被替换的会话
+        if !session.is_closed() {
+            let reply = WsMessage {
+                message_type: MessageType::HeartbeatAck,
+                event: Some(HEARTBEAT_EVENT.into()),
+                code: None,
+                message: None,
+                server_time: Some(now_millis()),
+                data: Some(serde_json::to_value(ack)?),
+                ..message
+            };
+            session.enqueue(reply.to_text_frame()?)?;
+        }
+        Ok(true)
     }
 
     // Record a heartbeat and build its acknowledgement 记录心跳并构建确认消息

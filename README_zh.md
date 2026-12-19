@@ -46,7 +46,8 @@ Axum WebSocket 集成，或在需要多节点投递时接入 Redis 等外部基�
 | --- | --- |
 | `rust-wing-core` | 核心会话、协议、路由、心跳和管理器 API。 |
 | `rust-wing-axum` | 基于 `rust-wing-core` 的 Axum WebSocket 集成。 |
-| `rust-wing-adapter` | Adapter 契约、内存 adapter，以及可选 Redis 后端组件。 |
+| `rust-wing-adapter` | 适配器契约、内存适配器和可选的 Redis、NATS、Kafka 后端。 |
+| `rust-wing-example` | 可运行的 Axum 应用，以及通过 `warp` 特性启用的 [Warp 示例](./docs/warp.md)。 |
 
 当前 crate 和模块关系图见 [源码架构图](./docs/source-architecture.md)。
 
@@ -55,9 +56,12 @@ Axum WebSocket 集成，或在需要多节点投递时接入 Redis 等外部基�
 RustWing 目前可以作为基础框架使用，但公共 API 仍处于稳定前阶段。在稳定版本发布前，
 crate 边界、配置命名和 adapter 细节仍可能调整。
 
+当前开发重点、后续阶段目标和待讨论的方向见[项目路线图](./ROADMAP_zh.md)。
+兼容范围、平台组合与升级步骤见[发布指南](./docs/release.md)，尚未发布的改动见[变更记录](./CHANGELOG.md)。
+
 ## 安装
 
-按需添加 crate：
+体验当前源码请使用下方路径依赖。注册表依赖示例使用工作区版本号，使用前请确认对应版本已发布并包含所需功能。
 
 ```toml
 [dependencies]
@@ -246,9 +250,15 @@ HTTP 503，不发送 101，也不创建会话。认证失败仍保留认证器�
 `AxumAuthPolicy` 与 `upgrade_with_auth_policy`。完整规则及用户／内部管理路由分离的
 可运行示例见 [认证与生产接入参考](./docs/authentication.md)。默认示例仍是演示认证。
 
+## Warp 接入示例
+
+[Warp 网关](./rust-wing-example/examples/warp_gateway/main.rs)直接使用 `rust-wing-core` 管理会话和路由。
+它在 WebSocket 升级前检查用户凭据和 Origin，提供本人会话查询、管理员定向推送、摘流和优雅停机。
+示例默认不启用，环境变量、请求格式及运行步骤见 [Warp 接入指南](./docs/warp.md)。
+
 ## 心跳协议
 
-Axum 集成会识别 JSON 文本帧形式的 RustWing 协议消息。客户端可以发送如下心跳：
+Axum 集成和 Warp 示例共用 `RustWing::try_handle_heartbeat_text` 处理 JSON 心跳。客户端可以发送如下心跳：
 
 ```json
 {
@@ -307,6 +317,16 @@ let wing = RustWing::new(
 - `broadcast_in(connection_type, frame)` 会在集群内广播给某个连接体系的全部会话。
 - `broadcast_all(frame)` 会广播给全部本地与远端会话。
 - `broadcast_local(frame)` 只广播当前节点。
+
+### 房间与分组投递
+
+使用 `join_room(&session, "team")` 按会话加入房间，使用 `send_to_room("team", frame).await`
+发送消息。同一用户的设备独立加入，断开时自动退出，不同连接体系的同名房间互相隔离。
+多个房间合并发送时按会话去重。即使开启集群，[单机接口](./rust-wing-example/examples/rooms.rs)仍只作用于当前节点。
+使用 `send_to_cluster_room("team", frame).await` 可跨节点投递，迁移后的新会话需要重新授权入房。
+详见[房间接口](./docs/rooms.md)、[双节点 Redis 示例](./rust-wing-example/examples/cluster_rooms.rs)和[故障恢复说明](./docs/cluster-recovery.md)。
+
+### 断开连接
 
 断开连接也遵循默认体系优先的命名：
 
@@ -396,6 +416,10 @@ HTTP 接口对这种部分成功保留原始原因对应的状态码，例如查
 投递。本地入队与远端发布均不代表客户端收到或业务处理完成。取消 future 或 HTTP
 连接中断时，调用方也可能收不到已有进度。本规则针对普通消息；Close 帧仍走断开
 连接流程，其错误不提供上述部分投递报告。
+
+需要业务确认时，可用 `MessageId::generate()` 为每条通知生成一次标识，在重试时复用。
+[可靠消息示例](./rust-wing-example/examples/reliable_delivery.rs)演示远端发布失败、手机断线和处理确认丢失后，
+如何只补发给未确认设备。示例使用内存状态，运行无需外部服务。详见[确认语义与方案取舍](./docs/reliable-delivery.md)。
 
 健康与本地诊断接口沿用 router 的保护器。`/health/live` 在 HTTP 服务仍可响应时
 返回 200，即使核心运行时已停止；`/health/ready` 仅在核心接入条件满足时返回 200，
@@ -867,15 +891,16 @@ cargo test -p rust-wing-axum --test websocket
 
 ```powershell
 $env:RUST_WING_TEST_REDIS_URL = 'redis://127.0.0.1:6379'
-cargo test -p rust-wing-adapter --features redis --test broker_lifecycle -- --ignored
+cargo test -p rust-wing-adapter --features redis --test broker_lifecycle -- --ignored --skip redis_sentinel_recovers_after_promotion
 cargo test -p rust-wing-adapter --features redis --lib -- --ignored
 $env:RUST_WING_TEST_NATS_URL = 'nats://127.0.0.1:4222'
 cargo test -p rust-wing-adapter --features nats --test broker_lifecycle -- --ignored
 ```
 
-Redis/NATS 断线测试要求使用单节点明文 TCP 实例。测试通过临时本地代理仅断开自己的
-订阅连接，验证接入降级、自动恢复和恢复后投递，不停止消息组件。Redis 还覆盖托管
-双节点远程投递和已释放节点标识的立即复用。代理自身有无需消息组件即可执行的本地测试。
+Redis/NATS 断线测试要求使用单节点明文 TCP 实例。临时本地代理仅断开测试自己的连接，
+验证接入降级、自动恢复和恢复后投递。Redis 还覆盖租约失效后的房间成员迁移、托管双节点
+远程投递和已释放节点标识的立即复用。代理自身有无需消息组件即可执行的本地测试。
+[Sentinel 场景](./docs/cluster-recovery.md)需在专用环境单独运行，并由环境管理者切主。
 
 Kafka 测试需在非 Windows 主机设置 `RUST_WING_TEST_KAFKA_BROKERS`，再执行
 `cargo test -p rust-wing-adapter --features kafka --test broker_lifecycle kafka_subscriber_restarts_and_delivers -- --ignored`，
@@ -940,7 +965,7 @@ Kafka 停机测试仍支持上述人工操作方式。CI 使用 `.github/scripts
 - 更多 Web 框架集成。
 - 更完善的 Redis 生产部署文档。
 - tracing、metrics 和运维钩子。
-- 基于核心路由模型的房间、频道和 topic 辅助能力。
+- 实测 Redis 切主期间的投递失败和恢复耗时。
 
 ## 安全说明
 

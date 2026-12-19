@@ -28,21 +28,24 @@ async fn send_and_receive(
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        // Match this probe independently of unrelated in-flight frames 将当前探测与无关的在途帧区分
-        loop {
-            let received = accepted
-                .outbound
-                .recv()
-                .await
-                .expect("session queue closed");
-            if received == frame {
-                break;
-            }
+    tokio::time::timeout(Duration::from_secs(15), wait_for_marker(accepted, frame))
+        .await
+        .expect("broker did not deliver the marker");
+}
+
+// Match this probe independently of unrelated in-flight frames 将当前探测与无关的在途帧区分
+async fn wait_for_marker(accepted: &mut AcceptedSession, frame: OutboundFrame) {
+    loop {
+        if accepted
+            .outbound
+            .recv()
+            .await
+            .expect("session queue closed")
+            == frame
+        {
+            return;
         }
-    })
-    .await
-    .expect("broker did not deliver the marker");
+    }
 }
 
 // Only sever this test's forwarded sockets; never stop the broker or other clients 仅断开本测试转发的 socket，不停止消息组件或其他客户端
@@ -55,6 +58,25 @@ struct FaultProxy {
 
 #[cfg(any(feature = "redis", feature = "nats"))]
 impl FaultProxy {
+    // Preserve the test database and credentials while replacing the endpoint 只替换地址，保留测试库和认证配置
+    #[cfg(feature = "redis")]
+    async fn for_redis(url: &str) -> (Self, String) {
+        let mut forwarded = redis::parse_redis_url(url).expect("invalid test Redis URL");
+        assert_eq!(
+            forwarded.scheme(),
+            "redis",
+            "proxy test requires plaintext TCP Redis"
+        );
+        let proxy = Self::start(
+            forwarded.host_str().unwrap().to_owned(),
+            forwarded.port().unwrap_or(6379),
+        )
+        .await;
+        forwarded.set_host(Some("127.0.0.1")).unwrap();
+        forwarded.set_port(Some(proxy.address.port())).unwrap();
+        (proxy, forwarded.to_string())
+    }
+
     async fn start(host: String, port: u16) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -182,19 +204,7 @@ async fn redis_subscriber_recovers_after_socket_loss() {
             RedisNodePublisherAdapter, RedisNodeSubscriberAdapter, RedisPublisherConfig,
         };
         let url = std::env::var("RUST_WING_TEST_REDIS_URL").expect("set RUST_WING_TEST_REDIS_URL");
-        let mut forwarded = redis::parse_redis_url(&url).expect("invalid test Redis URL");
-        assert_eq!(
-            forwarded.scheme(),
-            "redis",
-            "proxy test requires plaintext TCP Redis"
-        );
-        let proxy = FaultProxy::start(
-            forwarded.host_str().unwrap().to_owned(),
-            forwarded.port().unwrap_or(6379),
-        )
-        .await;
-        forwarded.set_host(Some("127.0.0.1")).unwrap();
-        forwarded.set_port(Some(proxy.address.port())).unwrap();
+        let (proxy, forwarded) = FaultProxy::for_redis(&url).await;
         let prefix = rust_wing_core::NodeId::generate().to_string();
         let publisher = RedisNodePublisherAdapter::connect(
             RedisPublisherConfig::new(url).with_channel_prefix(&prefix),
@@ -202,11 +212,212 @@ async fn redis_subscriber_recovers_after_socket_loss() {
         .await
         .unwrap();
         let subscriber = RedisNodeSubscriberAdapter::connect(
-            RedisPublisherConfig::new(forwarded.to_string()).with_channel_prefix(prefix),
+            RedisPublisherConfig::new(forwarded).with_channel_prefix(prefix),
         )
         .await
         .unwrap();
         verify_reconnect(publisher, subscriber, &proxy).await;
+    })
+    .await
+    .unwrap();
+}
+
+// Isolate both presence and Pub/Sub for one node until another node can claim its client 隔离一台节点的路由与订阅，等待另一台节点接管客户端
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires RUST_WING_TEST_REDIS_URL pointing to a standalone TCP test Redis"]
+async fn redis_room_migration_after_network_loss() {
+    use rust_wing_adapter::{
+        RedisPresenceConfig, RedisPublisherConfig, redis_rust_wing_from_parts,
+    };
+    tokio::time::timeout(DEADLINE, async {
+        let url = std::env::var("RUST_WING_TEST_REDIS_URL").unwrap();
+        let (proxy, forwarded) = FaultProxy::for_redis(&url).await;
+        let prefix = rust_wing_core::NodeId::generate().to_string();
+        let start = |endpoint: String| {
+            redis_rust_wing_from_parts(
+                RustWingConfig::default()
+                    .with_maintenance_enabled(false)
+                    .with_cluster_node_lease_ttl(Duration::from_secs(3)),
+                RedisPresenceConfig::new(&endpoint).with_key_prefix(&prefix),
+                RedisPublisherConfig::new(endpoint).with_channel_prefix(&prefix),
+            )
+        };
+        let old = start(forwarded).await.unwrap();
+        let new = start(url).await.unwrap();
+        let original = old.wing().accept_client("bob", "phone").await.unwrap();
+        let mut other = old.wing().accept_user("alice").await.unwrap();
+        old.wing().join_room(&original.session, "team").unwrap();
+        old.wing().join_room(&other.session, "team").unwrap();
+        old.wing().join_room(&other.session, "release").unwrap();
+
+        proxy.online.send_replace(false);
+        while old.is_ready()
+            || !new
+                .wing()
+                .list_all_cluster_routes()
+                .await
+                .unwrap()
+                .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(old.wing().accept_user("blocked").await.is_err());
+        let mut moved = new.wing().accept_client("bob", "phone").await.unwrap();
+        assert!(
+            new.wing()
+                .list_session_rooms(&moved.session)
+                .unwrap()
+                .is_empty()
+        );
+        new.wing().join_room(&moved.session, "team").unwrap();
+        let started = std::time::Instant::now();
+        proxy.online.send_replace(true);
+        while !old.is_ready() || !original.session.is_closed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!(
+            "Recovery {:?}, subscriber {:?}",
+            started.elapsed(),
+            old.subscriber_stats()
+        );
+        assert_eq!(old.wing().room_member_count("team").unwrap(), 1);
+        let frame = OutboundFrame::text("after recovery");
+        let report = new
+            .wing()
+            .send_to_cluster_rooms_except(
+                ["team", "release", "team"],
+                moved.session.id(),
+                frame.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                report.local_sessions,
+                report.remote_nodes,
+                report.remote_failures
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(other.outbound.recv().await.unwrap(), frame);
+        assert!(other.outbound.is_empty());
+        assert!(moved.outbound.is_empty());
+        old.shutdown().await.unwrap();
+        let report = new
+            .wing()
+            .send_to_cluster_room("team", frame.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                report.local_sessions,
+                report.remote_nodes,
+                report.remote_failures
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(moved.outbound.recv().await.unwrap(), frame);
+        new.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+// Observe an operator-controlled promotion without issuing administrative commands 观察专用环境的人工切主，不发送管理命令
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires dedicated Redis Sentinel, a replica and an operator-controlled promotion"]
+async fn redis_sentinel_recovers_after_promotion() {
+    use rust_wing_adapter::{
+        RedisDeployment, RedisPresenceConfig, RedisPublisherConfig, RedisSentinelConfig,
+        redis_rust_wing_from_parts,
+    };
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let url = std::env::var("RUST_WING_TEST_SENTINEL_URL").unwrap();
+        let service = std::env::var("RUST_WING_TEST_SENTINEL_SERVICE").unwrap();
+        let mut sentinel = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let mut lookup = redis::cmd("SENTINEL");
+        lookup.arg("get-master-addr-by-name").arg(&service);
+        let before: (String, u16) = lookup.query_async(&mut sentinel).await.unwrap();
+        let deployment = RedisDeployment::sentinel(RedisSentinelConfig::new([url], service));
+        let prefix = rust_wing_core::NodeId::generate().to_string();
+        let start = || {
+            redis_rust_wing_from_parts(
+                RustWingConfig::default()
+                    .with_maintenance_enabled(false)
+                    .with_cluster_node_lease_ttl(Duration::from_secs(6))
+                    .with_cluster_route_ttl(Duration::from_secs(240)),
+                RedisPresenceConfig::from_deployment(deployment.clone()).with_key_prefix(&prefix),
+                RedisPublisherConfig::from_deployment(deployment.clone())
+                    .with_channel_prefix(&prefix),
+            )
+        };
+        let sender = start().await.unwrap();
+        let receiver = start().await.unwrap();
+        let mut member = receiver.wing().accept_user("alice").await.unwrap();
+        receiver.wing().join_room(&member.session, "team").unwrap();
+        let initial = OutboundFrame::text("before promotion");
+        sender
+            .wing()
+            .send_to_cluster_room("team", initial.clone())
+            .await
+            .unwrap();
+        assert_eq!(member.outbound.recv().await.unwrap(), initial);
+        let baseline = receiver.subscriber_stats().reconnects_total;
+        eprintln!("Promote a synchronized replica in the dedicated Sentinel test deployment now.");
+        while lookup
+            .query_async::<(String, u16)>(&mut sentinel)
+            .await
+            .unwrap()
+            == before
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let started = std::time::Instant::now();
+        while !sender.is_ready()
+            || !receiver.is_ready()
+            || receiver.subscriber_stats().reconnects_total == baseline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The publish connection may still need its first refresh 发布连接可能尚未完成首次刷新
+        let mut failures = 0;
+        loop {
+            assert!(!member.session.is_closed());
+            let marker = OutboundFrame::text(format!("after promotion {failures}"));
+            let sent = sender
+                .wing()
+                .send_to_cluster_room("team", marker.clone())
+                .await;
+            if let Ok(report) = sent
+                && report.remote_nodes == 1
+                && report.remote_failures == 0
+                && tokio::time::timeout(
+                    Duration::from_secs(2),
+                    wait_for_marker(&mut member, marker),
+                )
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            failures += 1;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        receiver.wing().touch(&member.session).await.unwrap();
+        assert!(!member.session.is_closed());
+        eprintln!(
+            "Delivery after promotion {:?}, failed probes {failures}, subscriber {:?}",
+            started.elapsed(),
+            receiver.subscriber_stats()
+        );
+        receiver.shutdown().await.unwrap();
+        sender.shutdown().await.unwrap();
     })
     .await
     .unwrap();

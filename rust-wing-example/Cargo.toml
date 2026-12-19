@@ -7,16 +7,33 @@ publish = false
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
+futures-util = { workspace = true, optional = true }
 rust-wing-adapter = { path = "../rust-wing-adapter", features = ["redis"], optional = true }
 rust-wing-axum = { path = "../rust-wing-axum" }
 rust-wing-core = { path = "../rust-wing-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+subtle = { version = "2.6", optional = true }
 tokio = { workspace = true, features = ["signal"] }
+warp = { version = "0.4.3", features = ["server", "websocket", "test"], optional = true }
 
 [features]
 default = []
 redis = ["dep:rust-wing-adapter"]
+warp = ["dep:warp", "dep:futures-util", "dep:subtle"]
 
 [dev-dependencies]
 tower = { workspace = true }
+
+[[example]]
+name = "cluster_rooms"
+required-features = ["redis"]
+
+[[example]]
+name = "reliable_delivery"
+test = true
+
+[[example]]
+name = "warp_gateway"
+required-features = ["warp"]
+test = true

@@ -60,6 +60,10 @@ macro_rules! string_id {
 string_id!(NodeId);
 // Session identifier 会话标识
 string_id!(SessionId);
+// Stable application message identifier reused across delivery attempts 多次投递共用的业务消息标识
+string_id!(MessageId);
+// Room identifier scoped by connection type 按连接体系隔离的房间标识
+string_id!(RoomId);
 // Connection type identifier 连接体系标识
 string_id!(ConnectionType);
 // User identifier 用户标识
@@ -78,6 +82,13 @@ impl NodeId {
     // Generate a practically unique node identifier 生成实际使用中唯一的节点标识
     pub fn generate() -> Self {
         Self(format!("node-{}", uuid_v7_simple()))
+    }
+}
+
+impl MessageId {
+    /// Generate once per logical message and reuse on retry 每条业务消息生成一次，重试时复用
+    pub fn generate() -> Self {
+        Self(uuid_v7_simple())
     }
 }
 
