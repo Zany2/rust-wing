@@ -2,11 +2,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 
+use super::RoomIndex;
 use crate::config::{ConnectionPolicy, RustWingConfig};
 use crate::identity::{ClientId, ConnectionType, SessionId, UserId};
 use crate::session::Session;
@@ -18,6 +19,8 @@ const USER_LOCK_SHARDS: usize = 128;
 pub(super) struct Registry {
     // Direct session lookup by id 按会话标识直接查找
     pub(super) by_session: DashMap<SessionId, Session>,
+    // Local memberships are never shared across managers 房间成员仅属于当前管理器
+    pub(super) rooms: Arc<RoomIndex>,
     // Reverse index from connection-user pairs to session ids 连接体系用户组合到会话标识的反向索引
     by_user: DashMap<UserRouteKey, HashSet<SessionId>>,
     // Cross-system references keep metric scrapes independent of session count 跨体系引用计数使指标采集不依赖会话总量
@@ -103,8 +106,19 @@ impl Registry {
 
     // Remove one exact session from both indexes 从两个索引中移除一个精确会话
     pub(super) fn remove(&self, session: &Session) -> Option<Session> {
+        self.remove_if(session, |_| true)
+    }
+
+    // Check the current entry under the same lock as removal 在移除所持的同一把锁下检查当前条目
+    pub(super) fn remove_if(
+        &self,
+        session: &Session,
+        predicate: impl FnOnce(&Session) -> bool,
+    ) -> Option<Session> {
         let _mutation_guard = self.mutation_guard(session.connection_type(), session.user_id());
-        let (_, removed) = self.by_session.remove(session.id())?;
+        let (_, removed) = self
+            .by_session
+            .remove_if(session.id(), |_, current| predicate(current))?;
         self.remove_indexes(&removed);
         Some(removed)
     }
@@ -246,7 +260,7 @@ impl Registry {
     }
 
     // Lock the short index-mutation section for one user 锁定单个用户的短索引变更临界区
-    fn mutation_guard(
+    pub(super) fn mutation_guard(
         &self,
         connection_type: &ConnectionType,
         user_id: &UserId,
@@ -285,6 +299,7 @@ impl Registry {
 
     // Remove one exact session id from reverse indexes 从反向索引移除一个精确会话标识
     fn remove_indexes(&self, session: &Session) {
+        session.clear_rooms();
         let user_key = UserRouteKey::from_session(session);
         let session_id = session.id().clone();
         let client_key = ClientRouteKey::from_session(session);
@@ -334,6 +349,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             by_session: DashMap::new(),
+            rooms: Arc::default(),
             by_user: DashMap::new(),
             user_references: DashMap::new(),
             by_client: DashMap::new(),

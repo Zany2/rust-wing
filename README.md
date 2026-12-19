@@ -47,7 +47,8 @@ external infrastructure such as Redis when they need multi-node delivery.
 | --- | --- |
 | `rust-wing-core` | Core session, protocol, routing, heartbeat, and manager APIs. |
 | `rust-wing-axum` | Axum WebSocket integration built on top of `rust-wing-core`. |
-| `rust-wing-adapter` | Adapter contracts, memory adapter, and optional Redis backend pieces. |
+| `rust-wing-adapter` | Adapter contracts, memory adapter and optional Redis, NATS and Kafka backends. |
+| `rust-wing-example` | Runnable Axum application and an optional [Warp example](./docs/warp.md) behind the `warp` feature. |
 
 See [Source Architecture](./docs/source-architecture.md) for the current crate and module diagrams.
 
@@ -62,9 +63,14 @@ RustWing is usable as a foundation, but the public API is still pre-stable.
 Expect crate boundaries, configuration names, and adapter details to evolve
 before a stable release.
 
+See the [roadmap](./ROADMAP.md) for current priorities, planned milestones, and ideas under consideration.
+The [release guide](./docs/release.md) covers compatibility, supported combinations and upgrades.
+See the [changelog](./CHANGELOG.md) for unreleased changes.
+
 ## Installation
 
-Add the crates you need:
+Use the path dependencies below to try the current source. The registry examples
+show the workspace version and may not include the latest changes. Check availability before use.
 
 ```toml
 [dependencies]
@@ -218,10 +224,17 @@ and custom deadlines. See [Authentication and integration reference](./docs/auth
 for the rules and a runnable example separating user and administrative routes.
 The original default example remains demo authentication.
 
+## Warp integration example
+
+The [Warp gateway](./rust-wing-example/examples/warp_gateway/main.rs) uses `rust-wing-core`
+directly for sessions and routing. It checks the user token and Origin before upgrading,
+provides authenticated session lookup and administrative push, and drains connections
+on shutdown. See the [Warp guide](./docs/warp.md) for configuration and requests.
+
 ## Heartbeat Protocol
 
-The Axum integration recognizes RustWing protocol messages encoded as JSON text
-frames. A client heartbeat can be sent as:
+The Axum integration and the Warp example share `RustWing::try_handle_heartbeat_text`
+for JSON heartbeats. A client can send the following text frame.
 
 ```json
 {
@@ -284,6 +297,18 @@ Delivery targets are independent from the connection policy:
 - `broadcast_in(connection_type, frame)` broadcasts to one connection system across the cluster.
 - `broadcast_all(frame)` broadcasts to all local and remote sessions.
 - `broadcast_local(frame)` broadcasts only on the current node.
+
+### Rooms and group delivery
+
+Use `join_room(&session, "team")` to join a session and `send_to_room("team", frame).await`
+to send to its room. Devices join independently and leave on disconnect. Connection types
+isolate rooms with the same name. Sending to several rooms delivers at most once per session.
+The [local methods](./rust-wing-example/examples/rooms.rs) stay local when clustering is enabled.
+Use `send_to_cluster_room("team", frame).await` to include other nodes. After moving to
+another node, a new session needs authorization to join again. See the [room API guide](./docs/rooms.md),
+[two-node Redis example](./rust-wing-example/examples/cluster_rooms.rs) and [recovery guide](./docs/cluster-recovery.md).
+
+### Disconnecting sessions
 
 Disconnect targets follow the same default-first naming:
 
@@ -384,6 +409,11 @@ client receipt or business processing. Future cancellation or an HTTP disconnect
 can also prevent callers from receiving progress already made. This rule covers
 ordinary messages; Close frames continue through the disconnect workflow, whose
 errors do not provide this partial delivery report.
+
+For application acknowledgements, generate a `MessageId` once with `MessageId::generate()`
+and reuse it on retries. The [in-memory example](./rust-wing-example/examples/reliable_delivery.rs)
+retries only unconfirmed devices after a failed node publish, a lost ACK and a reconnect.
+See the [delivery reliability guide](./docs/reliable-delivery.md) for scope and trade-offs.
 
 Health and local diagnostic routes use the router's existing guard. `/health/live`
 returns 200 while the HTTP service can respond, even after the core runtime stops.
@@ -992,18 +1022,18 @@ before running them, for example in PowerShell:
 
 ```powershell
 $env:RUST_WING_TEST_REDIS_URL = 'redis://127.0.0.1:6379'
-cargo test -p rust-wing-adapter --features redis --test broker_lifecycle -- --ignored
+cargo test -p rust-wing-adapter --features redis --test broker_lifecycle -- --ignored --skip redis_sentinel_recovers_after_promotion
 cargo test -p rust-wing-adapter --features redis --lib -- --ignored
 $env:RUST_WING_TEST_NATS_URL = 'nats://127.0.0.1:4222'
 cargo test -p rust-wing-adapter --features nats --test broker_lifecycle -- --ignored
 ```
 
 Redis and NATS socket-loss tests require standalone plaintext TCP instances.
-They use an ephemeral loopback proxy to sever only their subscriber connections,
-then verify admission degradation, automatic recovery, and delivery after recovery.
-They do not stop the broker. Redis also tests remote delivery between managed
-nodes and immediate reuse of a released node id. The proxy itself has a local
-test that runs without a broker.
+An ephemeral loopback proxy disconnects only the test's sockets. The tests cover
+admission, reconnection and delivery. Redis scenarios also cover migration after
+lease loss, delivery between managed nodes and reuse of a released node ID.
+The proxy has a local test that runs without a broker. The separate
+[Sentinel scenario](./docs/cluster-recovery.md) requires a dedicated deployment and manual promotion.
 
 On a non-Windows host, set `RUST_WING_TEST_KAFKA_BROKERS` and run
 `cargo test -p rust-wing-adapter --features kafka --test broker_lifecycle kafka_subscriber_restarts_and_delivers -- --ignored`.
@@ -1084,7 +1114,7 @@ Useful contribution areas:
 - Additional web framework integrations.
 - More production-oriented Redis documentation.
 - Tracing, metrics, and operational hooks.
-- Room, channel, and topic helpers built on top of the core routing model.
+- Measuring delivery failures and recovery times during Redis failover.
 
 ## Security
 

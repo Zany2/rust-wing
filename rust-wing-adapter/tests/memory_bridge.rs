@@ -185,6 +185,54 @@ async fn memory_adapter_claim_prevents_displaced_route_refresh() {
     );
 }
 
+// Invalid deadlines must leave leases and competing routes intact 时间越界不得破坏租约或其他路由
+#[tokio::test]
+async fn memory_adapter_rejects_oversized_deadlines() {
+    let store = MemoryPresenceAdapter::new();
+    let ttl = Duration::from_secs(60);
+    let route = Route {
+        node_id: "node".into(),
+        connection_type: ConnectionType::default(),
+        user_id: "alice".into(),
+        session_id: "one".into(),
+        client_id: None,
+    };
+    store
+        .register_node(&route.node_id, "owner", ttl)
+        .await
+        .unwrap();
+    store.register(route.clone(), ttl).await.unwrap();
+    let other = Route {
+        session_id: "two".into(),
+        ..route.clone()
+    };
+    assert!(
+        store
+            .register_node(&route.node_id, "owner", Duration::MAX)
+            .await
+            .is_err()
+    );
+    assert!(store.register(other.clone(), Duration::MAX).await.is_err());
+    assert!(
+        store
+            .claim(other, ConnectionPolicy::UniqueUser, Duration::MAX)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .touch(
+                &route.connection_type,
+                &route.user_id,
+                &route.session_id,
+                Duration::MAX
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(store.list_all_routes().await.unwrap(), vec![route]);
+}
+
 // Test publisher adapter that records envelopes 测试用记录型发布适配器
 #[derive(Default)]
 struct RecordingPublisher {

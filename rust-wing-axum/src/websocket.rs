@@ -7,15 +7,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::{Sink, SinkExt, StreamExt};
 use rust_wing_core::{
-    AcceptedSession, DisconnectCause, FrameKind, HEARTBEAT_EVENT, HeartbeatData, Identity,
-    MessageType, OutboundFrame, Result, RuntimeStatus, RustWing, RustWingError, Session, WsMessage,
-    now_millis,
+    AcceptedSession, DisconnectCause, FrameKind, Identity, OutboundFrame, Result, RuntimeStatus,
+    RustWing, RustWingError, Session,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::auth::{AxumAuthContext, AxumAuthPolicy, AxumAuthenticator};
-use rust_wing_core::protocol::DEFAULT_PROTOCOL_VERSION;
 
 // Slow peers cannot hold a socket writer indefinitely 慢客户端不能无限占用 socket 写任务
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -581,34 +579,12 @@ where
     }
     context.session.check_inbound(text.len())?;
     // Try the RustWing protocol path before handing text to the application 先尝试 RustWing 协议路径再交给应用
-    if let Ok(message) = serde_json::from_str::<WsMessage>(&text) {
-        if is_heartbeat_message(&message) {
-            if message.version != DEFAULT_PROTOCOL_VERSION {
-                return Err(RustWingError::UnsupportedProtocolVersion(message.version));
-            }
-            let ack = context
-                .wing
-                .handle_heartbeat(&context.session, heartbeat_client_time(&message))
-                .await?;
-            if context.session.is_closed() {
-                return Ok(true);
-            }
-            let ack_message = WsMessage {
-                version: message.version,
-                message_type: MessageType::HeartbeatAck,
-                event: Some(HEARTBEAT_EVENT.into()),
-                request_id: message.request_id,
-                trace_id: message.trace_id,
-                seq: message.seq,
-                client_time: message.client_time,
-                code: None,
-                message: None,
-                server_time: Some(now_millis()),
-                data: Some(serde_json::to_value(ack)?),
-            };
-            context.session.enqueue(ack_message.to_text_frame()?)?;
-            return Ok(true);
-        }
+    if context
+        .wing
+        .try_handle_heartbeat_text(&context.session, &text)
+        .await?
+    {
+        return Ok(true);
     }
 
     // Non-heartbeat text counts as activity before application handling 非心跳文本在应用处理前计为活跃
@@ -640,20 +616,4 @@ pub(crate) fn axum_message_from_frame(frame: OutboundFrame) -> Result<Message> {
                 .into(),
         })),
     })
-}
-
-// Detect whether a protocol message is a heartbeat 判断协议消息是否为心跳
-fn is_heartbeat_message(message: &WsMessage) -> bool {
-    message.message_type == MessageType::Heartbeat
-        || message.event.as_deref() == Some(HEARTBEAT_EVENT)
-}
-
-// Extract the client heartbeat timestamp from a message 从消息中提取客户端心跳时间
-pub(crate) fn heartbeat_client_time(message: &WsMessage) -> Option<i64> {
-    message
-        .data
-        .clone()
-        .and_then(|data| serde_json::from_value::<HeartbeatData>(data).ok())
-        .and_then(|data| data.client_time)
-        .or(message.client_time)
 }

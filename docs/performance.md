@@ -131,14 +131,6 @@ after cleanup is not by itself evidence of a leak.
 客户端和服务端拓扑、文件描述符上限、可用临时端口范围及其他机器负载。正式比较时
 让负载生成器运行在另一台机器上，并单独观察生成器 CPU 和网络是否饱和。
 
-最初的目标是建立实测表，而不是立即调整底层数据结构：
-
-| 场景 / Scenario | Connections | Payload | Rounds | Ready / Requested | P95 / P99 | Server CPU delta | RSS / Peak RSS | Cleanup |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Echo | 按级别填写 | 256 B | 30 | 从报告读取 | 从报告读取 | 相邻阶段差 | 从报告读取 | 是否归零 |
-| Broadcast | 按级别填写 | 256 B | 30 | 从报告读取 | 从报告读取 | 相邻阶段差 | 从报告读取 | 是否归零 |
-| Idle | 按级别填写 | 无业务负载 | 30 | 从报告读取 | 不适用 | 相邻阶段差 | 从报告读取 | 是否归零 |
-
 相同目标地址的临时端口和 TIME_WAIT 可能先于框架成为瓶颈；提高连接数前检查 OS
 限制。暂不将慢消费者、重连风暴、TLS、集群路由或长期泄漏测试混进这三个基线场景。
 这些应作为独立实验，避免混淆延迟和资源变化的来源。
@@ -156,3 +148,90 @@ least three times. Record hardware, revision, compiler, OS limits, topology, and
 generator utilization. OS ports/TIME_WAIT may become the limiting resource first.
 Run the small correctness checks above separately from release-mode capacity runs;
 shared CI runners do not establish production performance.
+
+## Windows 本机实测 / Windows loopback results
+
+2026-12-19 的 [36 次独立记录](./capacity-baseline.csv) 均完成。各档实际就绪数和确认关闭数
+都等于请求数，累计建连 144,900 次，校验业务消息 2,898,000 次。每次结束时本地会话、
+用户、托管传输和待清理路由均归零，入站拒绝、队列满断开及写入失败均为零。
+
+下表每列取同组 3 次的中位数。P50、P95、P99 分别取各次分位数的中位数。
+接入时间覆盖全部连接的握手和首次回显。接收率包含轮间等待，广播按接收者计数。
+CPU 为全部就绪至测量结束之间的服务端进程 CPU 秒差，短窗口读数为零可能来自采样精度。
+RSS 取测量结束时的值，峰值取清理后读取的进程历史峰值。
+
+| 连接数 | 场景 | 接入 (s) | P50 / P95 / P99 (ms) | 接收/秒 | CPU (s) | RSS / 峰值 (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | echo | 0.026 | 1.36 / 2.39 / 2.81 | 968 | 0.000 | 21.8 / 21.8 |
+| 100 | broadcast | 0.008 | 1.35 / 2.25 / 2.59 | 968 | 0.016 | 21.4 / 21.5 |
+| 100 | idle | 0.008 | — | — | 0.000 | 21.3 / 21.4 |
+| 1,000 | echo | 0.090 | 12.93 / 22.74 / 24.82 | 7,483 | 0.250 | 146.5 / 146.5 |
+| 1,000 | broadcast | 0.072 | 14.14 / 19.35 / 20.49 | 8,309 | 0.109 | 147.8 / 147.9 |
+| 1,000 | idle | 0.095 | — | — | 0.000 | 145.8 / 145.9 |
+| 5,000 | echo | 0.894 | 78.36 / 117.02 / 128.16 | 18,884 | 3.609 | 702.7 / 702.8 |
+| 5,000 | broadcast | 0.917 | 86.28 / 125.99 / 133.01 | 21,633 | 7.375 | 704.7 / 704.8 |
+| 5,000 | idle | 0.864 | — | — | 0.000 | 700.4 / 700.4 |
+| 10,000 | echo | 2.418 | 161.23 / 234.79 / 253.19 | 22,756 | 4.828 | 1,392.3 / 1,392.4 |
+| 10,000 | broadcast | 2.638 | 176.76 / 277.11 / 293.24 | 26,280 | 17.891 | 1,398.1 / 1,398.1 |
+| 10,000 | idle | 2.635 | — | — | 0.000 | 1,387.7 / 1,387.8 |
+
+1 万连接时，广播的接收率高于回显，同时服务端的 CPU 时间也更高。回显按每个请求的
+往返时间计时，广播从协调器发令开始计时，两者的延迟不能直接用于比较服务端处理速度。
+空闲场景仅保持 3 秒，未覆盖默认心跳周期。清理后 RSS 和单次分位数见 CSV。
+
+All 36 runs reached the requested connection count and confirmed every close. Each cell
+shows the median of three runs. CPU and memory refer to the server process. The client
+and server shared a host, so the results include scheduling contention. The three-second
+idle runs only measure how much memory open sockets occupy over that interval.
+
+### 复现条件 / Reproduction
+
+- 源码基于 `d2f691b`，包含本次核心修复和下述压测客户端修复。RustWing 0.0.1，
+  `rustc 1.94.0 (4a4ef493e 2026-03-02)`，`x86_64-pc-windows-msvc`，LLVM 21.1.8，release。
+- Windows 11 build 22631，Ryzen 7 7840HS，16 个逻辑处理器，系统可见物理内存约
+  27.8 GiB。服务端和一个负载进程共享本机回环接口。机器还有日常后台负载，部分轮次
+  与核心测试重叠，未单独测量负载进程的饱和程度。跨机部署需另测。
+- 动态 TCP 端口为 49152–65535，其中 50000–50059 被系统保留。Windows 不使用
+  Unix 的 `ulimit -n`。单个源地址连接同一目标的端口预算不足以测 10 万连接。
+  未更改系统设置，也未外推 10 万连接的延迟或内存。
+
+按文首命令构建，依次测试 100、1000、5000、10000 个连接。每档按 echo、broadcast、
+idle 的顺序循环三次，每个场景重新启动服务端以重置峰值。下面以第一档的首次回显为例，
+第二个终端使用第一个终端打印的实际端口，每次更换输出文件名。客户端退出后停止对应服务端。
+
+```powershell
+# Terminal 1
+.\target\release\examples\capacity.exe server 127.0.0.1:0 10000
+
+# Terminal 2
+$env:RUST_WING_BENCH_INTERVAL_MS = '100'
+$env:RUST_WING_BENCH_PAYLOAD_BYTES = '256'
+$env:RUST_WING_BENCH_CONNECT_CONCURRENCY = '32'
+$env:RUST_WING_BENCH_TIMEOUT_SECS = '10'
+$base = Read-Host 'Server URL (ws://127.0.0.1:port)'
+.\target\release\examples\capacity.exe echo $base 100 30 target\100-echo-1.json
+```
+
+预跑时，1,000 连接广播曾在第 9 轮报 `unexpected or duplicate reply`。接收任务轮询
+通知后、读取 socket 前，另一任务可能已经发起下一轮广播。压测客户端现在只允许尚未
+处理该轮通知的非发起者补读一次广播预期，仍检查轮次、内容和重复接收。修复后从 100
+连接重新测量，表内未混入预跑数据。
+
+### 核心资源释放 / Core cleanup checks
+
+[核心负载测试](../rust-wing-core/tests/load.rs) 使用内存路由和有界写队列，独立于上述 WS 基线。
+下列命令包含默认跳过的五分钟测试。
+
+```sh
+cargo test --locked -p rust-wing-core --test load -- --include-ignored
+```
+
+- 慢消费者测试让 512 个会话中的一半停止读取容量为 1 的队列。第二次广播只移除积压的
+  256 个会话，其余会话正常接收。
+- 重连测试让 64 个用户各自并发接入同一客户端两次，共 16 轮、2,048 次接入。每轮只保留
+  64 个活跃会话，逐条核对路由标识和广播内容。
+- 持续运行测试历时约 301 秒。每 5 秒广播一次，64 个会话续期，另 64 个注销后重新接入。
+  60 轮共完成 3,840 次重建，每轮结束时均有 128 个会话和 128 条路由。
+
+三项测试都检查最后一个应用句柄释放后队列发送端已关闭，结束时会话、用户、托管传输、
+待清理项和实际在线路由均归零。五分钟结果覆盖多个默认路由周期，长期内存趋势仍需单独观测。

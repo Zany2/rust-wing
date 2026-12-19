@@ -131,33 +131,56 @@ async fn run_cleanup_maintenance(inner: Weak<Inner>, mut stop_rx: watch::Receive
 impl RustWing {
     // Remove sessions that exceeded the inactivity timeout 移除超过不活跃超时的会话
     pub async fn reap_inactive_sessions(&self) -> Result<usize> {
-        let sessions = self.all_sessions();
-        let inactive = sessions
-            .into_iter()
-            .filter(|session| session.is_inactive(self.inner.config.heartbeat_timeout))
-            .collect::<Vec<_>>();
-        for session in &inactive {
-            self.unregister_with_cause(session, DisconnectCause::HeartbeatTimeout)
-                .await?;
+        let timeout = self.inner.config.heartbeat_timeout;
+        let registry = &self.inner.registry;
+        let mut removed = 0;
+        for session in self.all_sessions() {
+            if !session.was_admitted() || !session.is_inactive(timeout) {
+                continue;
+            }
+            let _guard = registry
+                .operation_lock(session.connection_type(), session.user_id())
+                .lock()
+                .await;
+            if let Some(current) =
+                registry.remove_if(&session, |current| current.is_inactive(timeout))
+            {
+                self.finalize_removed_session(&current, DisconnectCause::HeartbeatTimeout)
+                    .await?;
+                removed += 1;
+            }
         }
-        Ok(inactive.len())
+        Ok(removed)
     }
 
     // Probe inactive sessions before removing them 探测失活会话后再移除
     async fn maintain_inactive_sessions(&self) -> usize {
-        let max_cleanup = self.inner.config.maintenance.max_cleanup_per_tick;
-        let max_probe = self.inner.config.maintenance.max_probe_per_tick;
-        let max_scan = max_cleanup.saturating_add(max_probe).max(1);
+        let config = &self.inner.config;
+        let max_cleanup = config.maintenance.max_cleanup_per_tick;
+        let max_probe = config.maintenance.max_probe_per_tick;
+        // Leave time for a scan and Pong before the route expires 为路由到期前的扫描和 Pong 留出时间
+        let probe_after =
+            if config.cluster.enabled && config.heartbeat_timeout > config.cluster.route_ttl / 2 {
+                config.heartbeat_interval.min(config.cluster.route_ttl / 2)
+            } else {
+                config.heartbeat_timeout
+            };
+        // A full batch of early probes must not skip the same tail on every scan 提前探测时避免每轮跳过同一批尾部会话
+        let max_scan = if probe_after < config.heartbeat_timeout {
+            max_probe
+        } else {
+            max_cleanup.saturating_add(max_probe)
+        };
         let sessions = self.next_maintenance_sessions(max_scan);
         let mut removed = 0;
         let mut probed = 0;
         for session in sessions {
-            if !session.is_inactive(self.inner.config.heartbeat_timeout) {
-                session.clear_probe();
+            if !session.was_admitted() || !session.is_inactive(probe_after) {
                 continue;
             }
-            if session.probe_expired(self.inner.config.maintenance.probe_timeout) {
-                if removed >= max_cleanup {
+            if session.probe_expired(config.maintenance.probe_timeout) {
+                // An early Ping never shortens the inactivity window 提前 Ping 不缩短失活窗口
+                if removed >= max_cleanup || !session.is_inactive(config.heartbeat_timeout) {
                     continue;
                 }
                 if self
@@ -177,7 +200,8 @@ impl RustWing {
             }
             probed += 1;
             if let Err(error) = self.send_liveness_probe(&session) {
-                if removed >= max_cleanup {
+                session.clear_probe();
+                if removed >= max_cleanup || !session.is_inactive(config.heartbeat_timeout) {
                     continue;
                 }
                 if self
@@ -221,26 +245,11 @@ impl RustWing {
             .operation_lock(session.connection_type(), session.user_id())
             .lock()
             .await;
-        let current = match self.get_session(session.id()) {
-            Ok(Some(current)) => current,
-            Ok(None) => return false,
-            Err(error) => {
-                self.inner
-                    .stats
-                    .record_maintenance_error(session.id(), &error);
-                return false;
-            }
-        };
-        if require_probe_expired && !current.is_inactive(self.inner.config.heartbeat_timeout) {
-            current.clear_probe();
-            return false;
-        }
-        if require_probe_expired
-            && !current.probe_expired(self.inner.config.maintenance.probe_timeout)
-        {
-            return false;
-        }
-        let Some(removed) = self.inner.registry.remove(&current) else {
+        let Some(removed) = self.inner.registry.remove_if(session, |current| {
+            current.is_inactive(self.inner.config.heartbeat_timeout)
+                && (!require_probe_expired
+                    || current.probe_expired(self.inner.config.maintenance.probe_timeout))
+        }) else {
             return false;
         };
         self.close_removed_session(&removed, cause);

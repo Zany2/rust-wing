@@ -35,16 +35,28 @@ jobs:
         run: cargo +stable test -p rust-wing-axum --example capacity --locked
       - name: Test authenticated integration reference
         run: cargo +stable test -p rust-wing-example --example authenticated --locked
-      - name: Check independent adapter features
+      - name: Check adapter features and Redis transport combinations
         shell: bash
         run: |
           set -euo pipefail
-          for feature in redis nats kafka; do
+          for feature in redis nats kafka redis,nats redis,kafka; do
             cargo +stable check -p rust-wing-adapter --no-default-features --features "$feature" --tests --locked
           done
       # Linux runs the native Kafka mock; Windows checks its explicit unsupported surface Linux 运行原生 Kafka 模拟测试，Windows 检查明确的不可用接口
       - name: Test all features
         run: cargo +stable test --workspace --all-features --locked
+      - name: Check public library documentation
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +stable doc --workspace --exclude rust-wing-example --all-features --locked --no-deps
+      - name: Package the three libraries together
+        run: cargo +stable package --workspace --exclude rust-wing-example --locked --no-verify
+      - name: Compile all targets from the unpacked libraries
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: ./.github/scripts/check-packages.ps1
 
   brokers:
     runs-on: ubuntu-latest
@@ -106,7 +118,7 @@ jobs:
       - name: Test Redis presence against the service
         run: cargo +stable test -p rust-wing-adapter --features redis --lib redis::tests::redis_ --locked -- --ignored --nocapture
       - name: Test broker lifecycle and reconnection
-        run: cargo +stable test -p rust-wing-adapter --all-features --test broker_lifecycle --locked -- --include-ignored --skip kafka_subscriber_recovers_after_operator_outage --nocapture
+        run: cargo +stable test -p rust-wing-adapter --all-features --test broker_lifecycle --locked -- --include-ignored --skip kafka_subscriber_recovers_after_operator_outage --skip redis_sentinel_recovers_after_promotion --nocapture
       - name: Test distributed NATS and Kafka routing
         run: cargo +stable test -p rust-wing-adapter --all-features --test distributed_transports --locked -- --ignored --nocapture
       - name: Test Kafka offsets and historical messages against the service

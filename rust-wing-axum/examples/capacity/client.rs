@@ -165,6 +165,26 @@ enum Event {
     },
 }
 
+// A broadcast can arrive between polling changed() and reading the socket 广播可能在轮询轮次通知与读取连接之间到达
+fn unseen_broadcast(
+    client: usize,
+    phase: &mut watch::Receiver<Phase>,
+) -> Option<(usize, Arc<str>, Instant)> {
+    if client == 0 || !phase.has_changed().ok()? {
+        return None;
+    }
+    match &*phase.borrow_and_update() {
+        Phase::Send {
+            round,
+            payload,
+            broadcast: true,
+            started,
+            ..
+        } => Some((*round, payload.clone(), *started)),
+        _ => None,
+    }
+}
+
 // Each socket has one reader throughout ramp-up, measurement, and idle periods 每条 socket 在接入、测量和空闲期间始终保持一个读任务
 async fn worker(
     client: usize,
@@ -221,7 +241,9 @@ async fn worker(
                 message = socket.next() => {
                     match message.ok_or_else(|| std::io::Error::other("socket ended"))?? {
                         Message::Text(text) => {
-                            let (round, payload, sent) = expected.take().ok_or_else(|| std::io::Error::other("unexpected or duplicate reply"))?;
+                            let (round, payload, sent) = expected.take()
+                                .or_else(|| unseen_broadcast(client, &mut phase))
+                                .ok_or_else(|| std::io::Error::other("unexpected or duplicate reply"))?;
                             if text.as_str() != payload.as_ref() { return Err(std::io::Error::other("reply payload mismatch").into()); }
                             let elapsed_us = micros(sent.elapsed());
                             events.send(Event::Delivered { client, round, elapsed_us }).await?;
@@ -258,6 +280,25 @@ async fn read_text(socket: &mut Socket) -> BenchResult<String> {
 
 fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u64::MAX as u128) as u64
+}
+
+#[test]
+fn early_broadcast_consumes_only_one_unseen_round() {
+    let (sender, mut receiver) = watch::channel(Phase::Wait);
+    let started = Instant::now();
+    for broadcast in [true, false] {
+        sender.send_replace(Phase::Send {
+            round: 7,
+            payload: "7:payload".into(),
+            request: "request".into(),
+            broadcast,
+            started,
+        });
+        assert!(unseen_broadcast(0, &mut receiver).is_none());
+        let expected = broadcast.then(|| (7, Arc::from("7:payload"), started));
+        assert_eq!(unseen_broadcast(1, &mut receiver), expected);
+        assert!(unseen_broadcast(1, &mut receiver).is_none());
+    }
 }
 
 async fn snapshot(

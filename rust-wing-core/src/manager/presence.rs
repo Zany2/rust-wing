@@ -1,5 +1,7 @@
 // Cluster presence and node lease lifecycle 集群在线状态与节点租约生命周期
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -8,7 +10,8 @@ use tokio::task::JoinHandle;
 
 use crate::cluster::{NodeLease, Route, RouteClaim, RouteRefresh};
 use crate::error::{Result, RustWingError};
-use crate::identity::uuid_v7_simple;
+use crate::identity::{SessionId, uuid_v7_simple};
+use crate::lifecycle::DisconnectCause;
 use crate::session::Session;
 
 use super::{Inner, RustWing};
@@ -89,6 +92,56 @@ impl RustWing {
         .await
     }
 
+    // Read ownership without recreating missing or displaced routes 只读核对路由，不重建丢失或被替换的路由
+    pub(super) async fn live_session_ids(
+        &self,
+        candidates: &HashSet<SessionId>,
+    ) -> Result<HashSet<SessionId>> {
+        let cluster = self
+            .inner
+            .cluster
+            .as_ref()
+            .ok_or_else(|| RustWingError::Cluster("missing presence store".into()))?;
+        presence_operation(
+            "presence ownership lookup",
+            cluster.presence.live_session_ids_for_instance(
+                &self.config().node_id,
+                &self.inner.instance_id,
+                candidates,
+            ),
+        )
+        .await
+    }
+
+    // Only retire sessions included in the pre-read snapshot 仅移除查询开始前已确认接入的旧会话
+    async fn reconcile_routes(&self) -> Result<()> {
+        let sessions = self
+            .all_sessions()
+            .into_iter()
+            .filter(|session| session.was_admitted() && !session.is_closed())
+            .collect::<Vec<_>>();
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let ids = sessions
+            .iter()
+            .map(|session| session.id().clone())
+            .collect();
+        let live = self.live_session_ids(&ids).await?;
+        let mut removed = 0;
+        for session in sessions {
+            if !live.contains(session.id())
+                && let Some(old) = self.inner.registry.remove(&session)
+            {
+                self.close_removed_session(&old, DisconnectCause::Replaced);
+                removed += 1;
+            }
+        }
+        tracing::info!(event = "routes_reconciled", node_id = %self.config().node_id,
+            checked = ids.len(), removed, "checked local routes after recovery");
+        Ok(())
+    }
+
     // Register this runtime instance as the owner of its node id 注册当前运行实例为节点标识持有者
     pub(super) async fn register_node_lease(&self) -> Result<()> {
         let Some(cluster) = &self.inner.cluster else {
@@ -115,6 +168,19 @@ impl RustWing {
         .map_err(|_| RustWingError::Timeout("node lease registration"))??;
         match lease {
             NodeLease::Acquired | NodeLease::Refreshed => {
+                let requested = self
+                    .inner
+                    .runtime
+                    .reconcile_routes
+                    .swap(false, Ordering::AcqRel);
+                if requested
+                    || lease == NodeLease::Acquired
+                    || !self.inner.runtime.node_lease_healthy()
+                {
+                    tokio::time::timeout(node_lease_refresh_interval(ttl), self.reconcile_routes())
+                        .await
+                        .map_err(|_| RustWingError::Timeout("route reconciliation"))??;
+                }
                 if std::time::Instant::now() >= valid_until {
                     return Err(RustWingError::Timeout("node lease registration"));
                 }
@@ -231,7 +297,7 @@ fn spawn_node_lease_refresher(
         let interval = node_lease_refresh_interval(first_inner.config.cluster.node_lease_ttl);
         drop(first_inner);
         let mut ticker = tokio::time::interval(interval);
-        let mut lease_failed = false;
+        let mut failed_since: Option<std::time::Instant> = None;
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -247,18 +313,18 @@ fn spawn_node_lease_refresher(
                     };
                     match result {
                         Ok(()) => {
-                            if lease_failed {
-                                tracing::info!(event = "node_lease_recovered", node_id = %wing.config().node_id, "node lease recovered");
+                            if let Some(started) = failed_since.take() {
+                                tracing::info!(event = "node_lease_recovered", node_id = %wing.config().node_id,
+                                    recovery_ms = started.elapsed().as_secs_f64() * 1000.0, "node lease recovered");
                             }
-                            lease_failed = false;
                         }
                         Err(error) => {
                             wing.inner.runtime.mark_node_lease_unhealthy(error.to_string());
-                            if !lease_failed {
+                            if failed_since.is_none() {
+                                failed_since = Some(std::time::Instant::now());
                                 tracing::warn!(event = "node_lease_failed", node_id = %wing.config().node_id,
                                     error_kind = error.kind(), "node lease refresh failed");
                             }
-                            lease_failed = true;
                         }
                     }
                 }

@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 // Built-in memory adapters 内置内存适配器
 pub mod memory;
 // Kafka external message adapters Kafka 外部消息适配器

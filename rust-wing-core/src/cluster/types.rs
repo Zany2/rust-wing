@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{ClientId, ConnectionType, NodeId, SessionId, UserId};
+use crate::identity::{ClientId, ConnectionType, NodeId, RoomId, SessionId, UserId};
 use crate::lifecycle::DisconnectCause;
 use crate::protocol::{FrameKind, OutboundFrame};
 
@@ -77,6 +77,15 @@ pub enum ClusterTarget {
     },
     // Target every session on the receiving node 定向到接收节点的全部会话
     BroadcastAll,
+    // Resolve room membership only on the owning node 仅在会话所属节点解析房间成员
+    Rooms {
+        // Isolate names by connection system 按连接体系隔离房间名
+        connection_type: ConnectionType,
+        // Union of exact room names 精确房间名的并集
+        rooms: Vec<RoomId>,
+        // Skip only this session 仅排除该会话
+        excluded: Option<SessionId>,
+    },
 }
 
 // Cross-node frame envelope 跨节点帧信封
@@ -130,6 +139,25 @@ impl ClusterEnvelope {
     pub fn new_for_session(session_id: SessionId, frame: OutboundFrame) -> Self {
         Self {
             target: ClusterTarget::Session { session_id },
+            frame_kind: frame.kind,
+            payload: frame.payload,
+            disconnect_cause: None,
+        }
+    }
+
+    // Send one room union per destination node 每个目标节点只接收一份房间并集
+    pub fn new_for_rooms(
+        connection_type: ConnectionType,
+        rooms: Vec<RoomId>,
+        excluded: Option<SessionId>,
+        frame: OutboundFrame,
+    ) -> Self {
+        Self {
+            target: ClusterTarget::Rooms {
+                connection_type,
+                rooms,
+                excluded,
+            },
             frame_kind: frame.kind,
             payload: frame.payload,
             disconnect_cause: None,

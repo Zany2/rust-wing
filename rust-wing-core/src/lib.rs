@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 // Public cluster module 公共集群模块
 pub mod cluster;
 // Public config module 公共配置模块
@@ -27,7 +29,9 @@ pub use config::{
 // Re-export error APIs 重导出错误接口
 pub use error::{Result, RustWingError};
 // Re-export identity APIs 重导出身份接口
-pub use identity::{ClientId, ConnectionType, Identity, NodeId, SessionId, UserId};
+pub use identity::{
+    ClientId, ConnectionType, Identity, MessageId, NodeId, RoomId, SessionId, UserId,
+};
 // Re-export lifecycle APIs 重导出生命周期接口
 pub use lifecycle::{DisconnectCause, SessionEvent};
 // Re-export manager API 重导出管理器接口

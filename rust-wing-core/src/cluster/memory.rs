@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,12 @@ impl MemoryPresenceStore {
     }
 }
 
+// Validate before displacing routes or changing a lease 替换路由或变更租约前校验过期时间
+fn checked_expiry(now: Instant, ttl: Duration) -> Result<Instant> {
+    now.checked_add(ttl)
+        .ok_or_else(|| RustWingError::InvalidConfig("presence TTL exceeds clock range".into()))
+}
+
 #[async_trait]
 impl PresenceStore for MemoryPresenceStore {
     // Insert or replace a user route 插入或替换用户路由
@@ -64,17 +70,16 @@ impl PresenceStore for MemoryPresenceStore {
             .routes
             .write()
             .map_err(|_| RustWingError::Cluster("presence store lock poisoned".into()))?;
-        let instance_id = self
-            .live_node_instances(Instant::now())?
-            .get(&route.node_id)
-            .cloned();
+        let now = Instant::now();
+        let expires_at = checked_expiry(now, ttl)?;
+        let instance_id = self.live_node_instances(now)?.get(&route.node_id).cloned();
         // Keep one route entry per live session 为每个活跃会话保留一条路由
         let key = PresenceKey::from_route(&route);
         routes.entry(key).or_default().insert(
             route.session_id.clone(),
             MemoryRoute {
                 route,
-                expires_at: Instant::now() + ttl,
+                expires_at,
                 instance_id,
             },
         );
@@ -295,6 +300,36 @@ impl PresenceStore for MemoryPresenceStore {
         Ok(nodes)
     }
 
+    // Check the lease and the route's recorded owner in one snapshot 在同一快照中核对节点租约与路由归属
+    async fn live_session_ids_for_instance(
+        &self,
+        node: &NodeId,
+        instance_id: &str,
+        candidates: &HashSet<SessionId>,
+    ) -> Result<HashSet<SessionId>> {
+        let routes = self
+            .routes
+            .read()
+            .map_err(|_| RustWingError::Cluster("presence store lock poisoned".into()))?;
+        let now = Instant::now();
+        if self.live_node_instances(now)?.get(node).map(String::as_str) != Some(instance_id) {
+            return Err(RustWingError::Cluster(
+                "node lease is not owned by this instance".into(),
+            ));
+        }
+        Ok(routes
+            .values()
+            .flat_map(|entries| entries.values())
+            .filter(|entry| {
+                entry.expires_at > now
+                    && &entry.route.node_id == node
+                    && entry.instance_id.as_deref() == Some(instance_id)
+                    && candidates.contains(&entry.route.session_id)
+            })
+            .map(|entry| entry.route.session_id.clone())
+            .collect())
+    }
+
     // Register or refresh a node lease 注册或刷新节点租约
     async fn register_node(
         &self,
@@ -307,19 +342,20 @@ impl PresenceStore for MemoryPresenceStore {
             .write()
             .map_err(|_| RustWingError::Cluster("presence node lease lock poisoned".into()))?;
         let now = Instant::now();
+        let expires_at = checked_expiry(now, ttl)?;
         if let Some(lease) = node_leases.get_mut(node_id) {
             if lease.expires_at > now && lease.instance_id != instance_id {
                 return Ok(NodeLease::Conflict);
             }
             lease.instance_id = instance_id.to_owned();
-            lease.expires_at = now + ttl;
+            lease.expires_at = expires_at;
             return Ok(NodeLease::Refreshed);
         }
         node_leases.insert(
             node_id.clone(),
             MemoryNodeLease {
                 instance_id: instance_id.to_owned(),
-                expires_at: now + ttl,
+                expires_at,
             },
         );
         Ok(NodeLease::Acquired)
@@ -381,6 +417,7 @@ impl MemoryPresenceStore {
         expected_instance: Option<&str>,
     ) -> Result<RouteClaim> {
         let now = Instant::now();
+        let expires_at = checked_expiry(now, ttl)?;
         let mut routes = self
             .routes
             .write()
@@ -419,7 +456,7 @@ impl MemoryPresenceStore {
             route.session_id.clone(),
             MemoryRoute {
                 route,
-                expires_at: now + ttl,
+                expires_at,
                 instance_id,
             },
         );
@@ -438,6 +475,7 @@ impl MemoryPresenceStore {
         expected_instance: Option<&str>,
     ) -> Result<RouteRefresh> {
         let now = Instant::now();
+        let expires_at = checked_expiry(now, ttl)?;
         // Acquire exclusive access before refreshing metadata 刷新元数据前获取独占访问
         let mut routes = self
             .routes
@@ -455,7 +493,7 @@ impl MemoryPresenceStore {
                     return Ok(RouteRefresh::Lost);
                 }
                 if entry.expires_at > now && entry.is_live(&live_nodes) {
-                    entry.expires_at = now + ttl;
+                    entry.expires_at = expires_at;
                     refreshed = true;
                 } else {
                     entries.remove(session_id);

@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -8,10 +8,15 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use crate::config::ResourceLimits;
 use crate::error::{Result, RustWingError};
 use crate::identity::{ClientId, ConnectionType, Identity, NodeId, SessionId, UserId};
+use crate::manager::RoomIndex;
 use crate::protocol::{OutboundFrame, now_millis};
 
 pub(crate) mod traffic;
 use traffic::TrafficStats;
+
+// Closing preserves whether admission ever succeeded 关闭时保留曾经接入成功的标记
+const ADMITTED: u8 = 1;
+const CLOSED: u8 = 2;
 
 // Shareable live session handle 可共享的活跃会话句柄
 #[derive(Debug, Clone)]
@@ -24,6 +29,8 @@ pub struct Session {
 #[derive(Debug)]
 struct SessionInner {
     traffic: Arc<TrafficStats>,
+    // Direct close must also release memberships without retaining the manager 直接关闭也要释放成员关系，且不延长管理器生命周期
+    rooms: Mutex<Weak<RoomIndex>>,
     // Session-owned limits and capacity reservation 会话持有的限制与容量预留
     limits: ResourceLimits,
     connection_slot: Mutex<Option<OwnedSemaphorePermit>>,
@@ -49,8 +56,8 @@ struct SessionInner {
     client_heartbeat_time: AtomicI64,
     // Latest liveness probe send time 最新存活探测发送时间
     last_probe_time: AtomicI64,
-    // Closed-state flag 关闭状态标记
-    closed: AtomicBool,
+    // Admission competes atomically with direct closure 接入确认与直接关闭原子互斥
+    lifecycle: AtomicU8,
     // Close reason signal independent from the bounded frame queue 独立于有界帧队列的关闭原因信号
     close_signal: watch::Sender<Option<Vec<u8>>>,
 }
@@ -110,14 +117,16 @@ impl AcceptedSession {
     // Create a session and its bounded outbound queue 创建会话及其有界出站队列
     #[cfg(test)]
     pub(crate) fn new(node_id: NodeId, identity: Identity, capacity: usize) -> Self {
-        Self::with_limits(
+        let accepted = Self::with_limits(
             node_id,
             identity,
             capacity,
             ResourceLimits::default(),
             None,
             Arc::default(),
-        )
+        );
+        assert!(accepted.session.try_admit());
+        accepted
     }
 
     pub(crate) fn with_limits(
@@ -138,6 +147,7 @@ impl AcceptedSession {
         let session = Session {
             inner: Arc::new(SessionInner {
                 traffic,
+                rooms: Mutex::new(Weak::new()),
                 inbound_budget: Mutex::new(InboundBudget {
                     updated_at: Instant::now(),
                     messages: limits.inbound_messages_per_second as f64,
@@ -158,7 +168,7 @@ impl AcceptedSession {
                 last_heartbeat_time: AtomicI64::new(0),
                 client_heartbeat_time: AtomicI64::new(0),
                 last_probe_time: AtomicI64::new(0),
-                closed: AtomicBool::new(false),
+                lifecycle: AtomicU8::new(0),
                 close_signal,
             }),
         };
@@ -243,8 +253,8 @@ impl Session {
     }
 
     fn enqueue_inner(&self, frame: OutboundFrame) -> Result<()> {
-        // Reject writes after closure 关闭后拒绝写入
-        if self.is_closed() {
+        // Only confirmed, open sessions can receive frames 仅已确认接入且未关闭的会话可接收帧
+        if self.inner.lifecycle.load(Ordering::Acquire) != ADMITTED {
             return Err(RustWingError::SessionClosed);
         }
         self.check_message_size(frame.payload.len())?;
@@ -264,11 +274,39 @@ impl Session {
         }
     }
 
+    // Called with the membership write lock held so a concurrent close cannot miss a join 在成员写锁内登记，防止并发关闭遗漏新成员
+    pub(crate) fn track_rooms(&self, index: &Arc<RoomIndex>) -> Result<()> {
+        let mut rooms = self
+            .inner
+            .rooms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.was_admitted() || self.is_closed() {
+            return Err(RustWingError::SessionClosed);
+        }
+        *rooms = Arc::downgrade(index);
+        Ok(())
+    }
+
+    // Release the per-session lock before taking the shared index lock 先释放会话锁再获取共享索引锁
+    pub(crate) fn clear_rooms(&self) {
+        let rooms = std::mem::take(
+            &mut *self
+                .inner
+                .rooms
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        if let Some(index) = rooms.upgrade() {
+            index.remove_session(self);
+        }
+    }
+
     // Mark the session closed and notify the writer 标记会话关闭并通知写端
     pub fn close(&self, reason: impl Into<Vec<u8>>) {
         // Only the first closer emits a close frame 仅首次关闭者发送关闭帧
-        let already_closed = self.inner.closed.swap(true, Ordering::AcqRel);
-        if !already_closed {
+        if self.inner.lifecycle.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED == 0 {
+            self.clear_rooms();
             self.inner
                 .connection_slot
                 .lock()
@@ -298,9 +336,20 @@ impl Session {
         self.inner.close_signal.subscribe()
     }
 
+    pub(crate) fn try_admit(&self) -> bool {
+        self.inner
+            .lifecycle
+            .compare_exchange(0, ADMITTED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn was_admitted(&self) -> bool {
+        self.inner.lifecycle.load(Ordering::Acquire) & ADMITTED != 0
+    }
+
     // Read the current closed state 读取当前关闭状态
     pub fn is_closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
+        self.inner.lifecycle.load(Ordering::Acquire) & CLOSED != 0
     }
 
     fn check_message_size(&self, bytes: usize) -> Result<()> {
